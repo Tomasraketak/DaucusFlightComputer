@@ -1,0 +1,175 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+
+#include "../common/daucus_kf.h"
+#include "../common/daucus_protocol.h"
+#include "../common/daucus_params.h"
+
+static int s_fails = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+        s_fails++; \
+    } \
+} while (0)
+
+static void test_kf_predict_and_correct(void)
+{
+    daucus_kf_t k;
+    daucus_kf_reset(&k, 0.0f, 0.0f, 1.0f, 0.5f, 0.2f);
+
+    // 1 second of constant 10 m/s^2 acceleration at 200 Hz -> p=5 m, v=10 m/s
+    for (int i = 0; i < 200; i++) {
+        daucus_kf_predict(&k, 10.0f, 0.005f, 0.3f, 0.01f);
+    }
+    CHECK(std::fabs(k.x[0] - 5.0f) < 0.05f, "KF position integration");
+    CHECK(std::fabs(k.x[1] - 10.0f) < 0.05f, "KF velocity integration");
+    CHECK(std::fabs(k.P[0][1] - k.P[1][0]) < 1e-6f, "KF P[0][1] symmetry");
+    CHECK(std::fabs(k.P[0][2] - k.P[2][0]) < 1e-6f, "KF P[0][2] symmetry");
+
+    // Reject wild 500 m outlier via 4-sigma innovation gate
+    int ok = daucus_kf_correct(&k, 0, 500.0f, 0.25f, 4.0f);
+    CHECK(ok == 0, "KF innovation gate should reject 500 m outlier");
+
+    // Accept realistic measurement near 5.1 m
+    ok = daucus_kf_correct(&k, 0, 5.1f, 0.25f, 4.0f);
+    CHECK(ok == 1, "KF should accept realistic barometer update");
+    CHECK(k.x[0] > 5.0f && k.x[0] < 5.15f, "KF update should pull toward 5.1 m");
+}
+
+static void test_apogee_detector_nominal_flight(void)
+{
+    daucus_apogee_t ap;
+    daucus_apogee_reset(&ap);
+
+    daucus_apogee_cfg_t cfg = {};
+    cfg.min_time_s    = 1.5f;
+    cfg.min_alt_m     = 10.0f;
+    cfg.drop_m        = 1.5f;
+    cfg.vz_thresh_mps = 0.5f;
+    cfg.hold_ms       = 150;
+    cfg.backup_s      = 25.0f;
+
+    // Simulate 1-D rocket: 2 s burn at +40 m/s^2 (5g), then ballistic coast (-9.81 m/s^2)
+    float alt = 0.0f, vz = 0.0f;
+    const float dt = 0.01f;
+    daucus_apogee_reason_t trig = DAUCUS_APOGEE_NONE;
+    float trig_t = 0.0f;
+    float true_apogee_t = 0.0f;
+    float true_peak_alt = 0.0f;
+
+    for (int step = 1; step <= 2000; step++) {
+        const float t = step * dt;
+        const float a = (t <= 2.0f) ? 40.0f : -9.81f;
+        const float acc_g = (t <= 2.0f) ? 5.08f : 0.05f;
+        vz  += a * dt;
+        alt += vz * dt;
+        if (alt > true_peak_alt) {
+            true_peak_alt = alt;
+            true_apogee_t = t;
+        }
+        daucus_apogee_reason_t r = daucus_apogee_step(&ap, &cfg, alt, vz, acc_g, t, (uint32_t)(step * 10));
+        if (r != DAUCUS_APOGEE_NONE && trig == DAUCUS_APOGEE_NONE) {
+            trig = r;
+            trig_t = t;
+            break;
+        }
+    }
+
+    CHECK(trig == DAUCUS_APOGEE_PRIMARY, "Nominal flight must trigger PRIMARY apogee");
+    CHECK(trig_t > true_apogee_t && (trig_t - true_apogee_t) < 0.8f,
+          "Apogee trigger should occur within 0.8 s after true peak");
+    CHECK(std::fabs(ap.max_alt_m - true_peak_alt) < 0.5f, "Max altitude tracked accurately");
+}
+
+static void test_apogee_burnout_lockout_and_timeout(void)
+{
+    daucus_apogee_t ap;
+    daucus_apogee_reset(&ap);
+
+    daucus_apogee_cfg_t cfg = {};
+    cfg.min_time_s    = 1.5f;
+    cfg.min_alt_m     = 10.0f;
+    cfg.drop_m        = 1.5f;
+    cfg.vz_thresh_mps = 0.5f;
+    cfg.hold_ms       = 150;
+    cfg.backup_s      = 12.0f;
+
+    // Under 4g thrust, even if baro glitches down by 10 m, must NOT deploy
+    ap.max_alt_m = 50.0f;
+    for (uint32_t ms = 2000; ms <= 2500; ms += 20) {
+        auto r = daucus_apogee_step(&ap, &cfg, 35.0f, -1.0f, 4.0f, ms * 1e-3f, ms);
+        CHECK(r == DAUCUS_APOGEE_NONE, "Must inhibit apogee during high-G motor burn");
+    }
+
+    // Backup timer fires at 12.0 s even if baro stuck
+    auto r_to = daucus_apogee_step(&ap, &cfg, 50.0f, 5.0f, 1.0f, 12.1f, 12100);
+    CHECK(r_to == DAUCUS_APOGEE_TIMEOUT, "Backup timer must trigger TIMEOUT apogee");
+}
+
+static void test_protocol_and_params(void)
+{
+    // LoRa telemetry packet CRC
+    daucus_tlm_t tlm = {};
+    tlm.seq = 42;
+    tlm.state = DAUCUS_ST_ASCENT;
+    tlm.alt_cm = 12345;
+    daucus_tlm_seal(&tlm);
+    CHECK(daucus_tlm_valid(&tlm) == 1, "Valid sealed telemetry packet");
+    tlm.alt_cm ^= 0x01;
+    CHECK(daucus_tlm_valid(&tlm) == 0, "Corrupted telemetry packet must fail CRC");
+
+    // LittleFS log record CRC
+    daucus_log_rec_t rec = {};
+    rec.state = DAUCUS_ST_APOGEE;
+    rec.pz = 321.5f;
+    daucus_log_seal(&rec);
+    CHECK(daucus_log_valid(&rec) == 1, "Valid sealed log record");
+    rec.state = 0;
+    CHECK(daucus_log_valid(&rec) == 0, "Corrupted log record must fail CRC");
+
+    // I2C Experiment command & status CRC
+    daucus_exp_cmd_t cmd = {};
+    cmd.cmd = DAUCUS_EXP_CMD_START;
+    cmd.seq = 7;
+    daucus_exp_cmd_seal(&cmd);
+    CHECK(daucus_exp_cmd_valid(&cmd) == 1, "Valid experiment command");
+    cmd.seq = 8;
+    CHECK(daucus_exp_cmd_valid(&cmd) == 0, "Corrupted experiment command must fail CRC");
+
+    daucus_exp_status_t st = {};
+    st.flags = DAUCUS_EXP_FL_ADC1_OK | DAUCUS_EXP_FL_FLASH_OK;
+    st.rms_uv[0] = 350;
+    daucus_exp_status_seal(&st);
+    CHECK(daucus_exp_status_valid(&st) == 1, "Valid experiment status");
+    st.rms_uv[0] = 351;
+    CHECK(daucus_exp_status_valid(&st) == 0, "Corrupted experiment status must fail CRC");
+
+    // Parameters defaults, lookup, clamp, validation
+    daucus_params_t p;
+    daucus_params_defaults(&p);
+    CHECK(daucus_params_valid(&p) == 1, "Default params valid");
+    int id = daucus_param_find("srv.deploy_us");
+    CHECK(id == DAUCUS_P_SRV_DEPLOY_US, "Param lookup by key");
+    CHECK(daucus_param_set(&p, id, 9999.0f) == 1, "Param set succeeds");
+    CHECK(p.v[id] == 2500.0f, "Param set clamps to max_val");
+    CHECK(daucus_params_valid(&p) == 1, "Param table stays valid after set");
+}
+
+int main(void)
+{
+    test_kf_predict_and_correct();
+    test_apogee_detector_nominal_flight();
+    test_apogee_burnout_lockout_and_timeout();
+    test_protocol_and_params();
+
+    if (s_fails == 0) {
+        std::printf("ALL DAUCUS HOST TESTS PASSED\n");
+        return 0;
+    }
+    std::fprintf(stderr, "%d test(s) FAILED\n", s_fails);
+    return 1;
+}

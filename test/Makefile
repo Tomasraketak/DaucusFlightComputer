@@ -1,0 +1,32 @@
+CXX := g++
+CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Wdouble-promotion
+
+.PHONY: check test sync sync-fix pycheck clean
+
+check: sync test pycheck
+
+test: test_daucus
+	./test_daucus
+
+test_daucus: test_daucus.cpp ../common/daucus_kf.h ../common/daucus_protocol.h ../common/daucus_params.h
+	$(CXX) $(CXXFLAGS) -o $@ test_daucus.cpp -lm
+
+sync:
+	@diff -q ../common/daucus_kf.h       ../Daucus_FC/daucus_kf.h
+	@diff -q ../common/daucus_protocol.h ../Daucus_FC/daucus_protocol.h
+	@diff -q ../common/daucus_params.h   ../Daucus_FC/daucus_params.h
+	@diff -q ../common/daucus_protocol.h ../Experiment_Flutter/daucus_protocol.h
+	@diff -q ../common/daucus_protocol.h ../Ground_Receiver/daucus_protocol.h
+	@echo "OK    shared headers are in sync"
+
+sync-fix:
+	cp ../common/daucus_kf.h ../common/daucus_protocol.h ../common/daucus_params.h ../Daucus_FC/
+	cp ../common/daucus_protocol.h ../Experiment_Flutter/
+	cp ../common/daucus_protocol.h ../Ground_Receiver/
+
+pycheck:
+	python3 -m py_compile ../Diagnostics/daucus_diag.py ../Diagnostics/daucus_widgets.py ../Diagnostics/calib_fit.py ../tools/daucus_log.py
+	python3 -c "import sys; sys.path.insert(0, '../tools'); import daucus_log as dl, struct; raw=struct.pack(dl.LOG_REC_FMT[:-1], 0xD1, 4, 7, 12345, 1.0, 2.0, 345.5, 0.5, -0.2, 0.0, 0.0, 0.0, -9.81, 0, 0, 0, 215, 491950600, 166068400, 97500, 120, 850, 9, 1); raw += struct.pack('<H', dl.crc16_ccitt(raw)); r = dl.decode_flight_record(raw); assert r and abs(r['pz'] - 345.5) < 1e-4 and r['servo_deployed'] == 1; print('OK    daucus_log.py binary codec verified')"
+
+clean:
+	rm -f test_daucus

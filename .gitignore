@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Build & test outputs
+test/test_daucus
+test/*.o
+*.elf
+*.uf2
+*.bin
+*.hex
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+
+# Exported flight logs
+*.csv
+logs/
