@@ -48,6 +48,7 @@ bool core1_separate_stack = true;  // INSLIB needs ~6.8 kB stack on Core 0
 #include "daucus_protocol.h"
 #include "daucus_kf.h"
 #include "daucus_params.h"
+#include "daucus_tvc.h"
 #include "daucus_imu_compat.h"
 
 // Forward declarations for Arduino IDE auto-prototyping safety
@@ -79,10 +80,10 @@ static const uint8_t DAUCUS_PIN_LORA_RST   = 21;   // D11 (RESET)
 static const uint8_t DAUCUS_PIN_LORA_DIO0  = 6;    // D4  (DIO0)
 
 // Actuators, UI & Breakwire
-static const uint8_t DAUCUS_PIN_SERVO1     = 9;    // D18 (SR1_5V1 ch1 — primary parachute)
-static const uint8_t DAUCUS_PIN_SERVO2     = 7;    // D5  (SR1_5V1 ch2 — auxiliary)
-static const uint8_t DAUCUS_PIN_RGB        = 28;   // D2  (SK6812 via 200R R3)
-static const uint8_t DAUCUS_PIN_BUZZER     = 27;   // D1  (FUET-1230 4kHz piezo via 200R R4)
+static const uint8_t DAUCUS_PIN_SERVO1     = 9;    // D18 (SR1_5V1 ch1 — chute OR TVC X)
+static const uint8_t DAUCUS_PIN_SERVO2     = 7;    // D5  (SR1_5V1 ch2 — aux   OR TVC Y)
+static const uint8_t DAUCUS_PIN_RGB        = 28;   // D2  (SK6812 via 200R R3 / SR1_5V1 ch3)
+static const uint8_t DAUCUS_PIN_BUZZER     = 27;   // D1  (FUET-1230 4kHz piezo / SR1_5V1 ch4)
 static const uint8_t DAUCUS_PIN_TRH        = 26;   // D0  (TRH1/TRH2 breakwire, 10k pull-down)
 
 // Rates & limits
@@ -115,6 +116,7 @@ struct AttitudeSnap {
     float R[3][3];         // body -> pad-ENU
     float q[4];            // (w, x, y, z) body -> pad-ENU
     float a_pad[3];        // gravity-free world accel (m/s^2, ENU)
+    float w_body_dps[3];   // body-frame gyro rates [deg/s] (TriSense axes)
     float w_abs_dps;       // |gyro| sum deg/s
     float roll, pitch, yaw;// deg
     float hz;
@@ -145,7 +147,14 @@ static AttitudeSnap      s_att;
 // Actuators & UI
 static Servo             s_servo1;
 static Servo             s_servo2;
+static Servo             s_servo_chute;     // used on GPIO28/27 when TVC owns GPIO9/7
+static uint8_t           s_chute_attached_pin = 0;
 static Adafruit_NeoPixel s_rgb(1, DAUCUS_PIN_RGB, NEO_GRB + NEO_KHZ800);
+
+// TVC controller state
+static daucus_tvc_t      s_tvc;
+static uint32_t          s_tvc_circle_t0  = 0;
+static bool              s_tvc_circle_on  = false;
 
 // Kalman estimator (ENU: East, North, Up)
 static daucus_kf_t       s_kx, s_ky, s_kz;
@@ -176,6 +185,7 @@ static bool              s_chute_deployed = false;
 static uint32_t          s_servo_dep_ms   = 0;
 static uint16_t          s_servo1_us      = 1000;
 static uint16_t          s_servo2_us      = 1000;
+static uint16_t          s_chute_us       = 1000;
 static daucus_apogee_t   s_apogee;
 static bool              s_raw_stream     = false;
 static bool              s_rgb_override   = false;
@@ -271,8 +281,29 @@ static int32_t clamp_i32(float v)
     return (int32_t)lrintf(v);
 }
 
+static inline bool tvc_enabled(void) { return PRM(TVC_ENABLE) > 0.5f; }
+
+static uint8_t chute_servo_pin(void)
+{
+    const int p = (int)lrintf(PRM(SRV_PIN));
+    if (p <= 0) return 0; // no parachute servo (e.g. motor ejection)
+    if (tvc_enabled()) {
+        // TVC owns GPIO9 (Ch1) and GPIO7 (Ch2); parachute uses Ch3 (GPIO28) or Ch4 (GPIO27)
+        if (p == DAUCUS_PIN_BUZZER) return DAUCUS_PIN_BUZZER;
+        return DAUCUS_PIN_RGB; // default Ch3 (GPIO28) in TVC mode
+    }
+    if (p == DAUCUS_PIN_SERVO2) return DAUCUS_PIN_SERVO2;
+    if (p == DAUCUS_PIN_RGB)    return DAUCUS_PIN_RGB;
+    if (p == DAUCUS_PIN_BUZZER) return DAUCUS_PIN_BUZZER;
+    return DAUCUS_PIN_SERVO1;
+}
+
+static inline bool rgb_pin_free(void)  { return chute_servo_pin() != DAUCUS_PIN_RGB; }
+static inline bool buzz_pin_free(void) { return chute_servo_pin() != DAUCUS_PIN_BUZZER; }
+
 static void buzz_start(uint16_t freq_hz, uint16_t dur_ms)
 {
+    if (!buzz_pin_free()) return;
     tone(DAUCUS_PIN_BUZZER, freq_hz);
     s_buzz_off_ms = millis() + dur_ms;
     if (s_buzz_off_ms == 0) s_buzz_off_ms = 1;
@@ -280,6 +311,7 @@ static void buzz_start(uint16_t freq_hz, uint16_t dur_ms)
 
 static void buzz_service(uint32_t now_ms)
 {
+    if (!buzz_pin_free()) return;
     if (s_buzz_off_ms != 0 && (int32_t)(now_ms - s_buzz_off_ms) >= 0) {
         noTone(DAUCUS_PIN_BUZZER);
         s_buzz_off_ms = 0;
@@ -293,6 +325,7 @@ static void buzz_service(uint32_t now_ms)
 
 static void rgb_set(uint8_t r, uint8_t g, uint8_t b)
 {
+    if (!rgb_pin_free()) return;
     s_rgb.setPixelColor(0, s_rgb.Color(r, g, b));
     s_rgb.show();
 }
@@ -300,6 +333,7 @@ static void rgb_set(uint8_t r, uint8_t g, uint8_t b)
 static void rgb_service(uint32_t now_ms)
 {
     static uint32_t last_ms = 0;
+    if (!rgb_pin_free()) return;
     if ((uint32_t)(now_ms - last_ms) < 80u) return;
     last_ms = now_ms;
 
@@ -350,28 +384,8 @@ static void rgb_service(uint32_t now_ms)
 }
 
 // =====================================================================
-//  4. PARACHUTE SERVO CONTROL
+//  4. PARACHUTE & TVC SERVO CONTROL
 // =====================================================================
-static uint8_t primary_servo_pin(void)
-{
-    return (PRM(SRV_PIN) < 8.0f) ? DAUCUS_PIN_SERVO2 : DAUCUS_PIN_SERVO1;
-}
-
-static void servo_write_primary(uint16_t us)
-{
-    if (us < 500u) us = 500u;
-    if (us > 2500u) us = 2500u;
-    if (primary_servo_pin() == DAUCUS_PIN_SERVO1) {
-        if (!s_servo1.attached()) s_servo1.attach(DAUCUS_PIN_SERVO1, 500, 2500);
-        s_servo1.writeMicroseconds(us);
-        s_servo1_us = us;
-    } else {
-        if (!s_servo2.attached()) s_servo2.attach(DAUCUS_PIN_SERVO2, 500, 2500);
-        s_servo2.writeMicroseconds(us);
-        s_servo2_us = us;
-    }
-}
-
 static void servo_write_ch(uint8_t ch, uint16_t us)
 {
     if (us < 500u) us = 500u;
@@ -384,7 +398,43 @@ static void servo_write_ch(uint8_t ch, uint16_t us)
         if (!s_servo2.attached()) s_servo2.attach(DAUCUS_PIN_SERVO2, 500, 2500);
         s_servo2.writeMicroseconds(us);
         s_servo2_us = us;
+    } else if (ch == 3 || ch == 4) {
+        const uint8_t pin = (ch == 3) ? DAUCUS_PIN_RGB : DAUCUS_PIN_BUZZER;
+        if (s_servo_chute.attached() && s_chute_attached_pin != pin) s_servo_chute.detach();
+        if (!s_servo_chute.attached()) {
+            s_servo_chute.attach(pin, 500, 2500);
+            s_chute_attached_pin = pin;
+        }
+        s_servo_chute.writeMicroseconds(us);
+        s_chute_us = us;
     }
+}
+
+static void servo_write_primary(uint16_t us)
+{
+    const uint8_t pin = chute_servo_pin();
+    if (pin == 0) return;
+    if (pin == DAUCUS_PIN_SERVO1)      { servo_write_ch(1, us); s_chute_us = us; }
+    else if (pin == DAUCUS_PIN_SERVO2) { servo_write_ch(2, us); s_chute_us = us; }
+    else if (pin == DAUCUS_PIN_RGB)    { servo_write_ch(3, us); }
+    else if (pin == DAUCUS_PIN_BUZZER) { servo_write_ch(4, us); }
+}
+
+static void tvc_apply_deg(float x_deg, float y_deg)
+{
+    const float lim = PRM(TVC_MAX_DEG);
+    x_deg = daucus_tvc_clamp(x_deg, -lim, lim);
+    y_deg = daucus_tvc_clamp(y_deg, -lim, lim);
+    s_tvc.cmd_x_deg = x_deg;
+    s_tvc.cmd_y_deg = y_deg;
+    servo_write_ch(1, daucus_tvc_deg_to_us(x_deg, PRM(TVC_X_TRIM_US), PRM(TVC_US_PER_DEG), PRM(TVC_X_SIGN)));
+    servo_write_ch(2, daucus_tvc_deg_to_us(y_deg, PRM(TVC_Y_TRIM_US), PRM(TVC_US_PER_DEG), PRM(TVC_Y_SIGN)));
+}
+
+static void tvc_center(void)
+{
+    if (!tvc_enabled()) return;
+    tvc_apply_deg(0.0f, 0.0f);
 }
 
 static void servo_lock_parachute(void)
@@ -410,6 +460,23 @@ static void servo_service(uint32_t now_ms)
         if ((uint32_t)(now_ms - s_servo_dep_ms) > (uint32_t)(hold_s * 1000.0f)) {
             if (s_servo1.attached()) s_servo1.detach();
             if (s_servo2.attached()) s_servo2.detach();
+            if (s_servo_chute.attached()) s_servo_chute.detach();
+        }
+    }
+    if (s_tvc_circle_on) {
+        if (s_state != DAUCUS_ST_TEST) {
+            s_tvc_circle_on = false;
+            tvc_center();
+        } else {
+            const uint32_t el = (uint32_t)(now_ms - s_tvc_circle_t0);
+            if (el >= 2500u) {
+                s_tvc_circle_on = false;
+                tvc_center();
+            } else {
+                const float ang = (float)el * (2.0f * 3.14159265f / 1250.0f);
+                const float amp = PRM(TVC_MAX_DEG) * 0.85f;
+                tvc_apply_deg(amp * cosf(ang), amp * sinf(ang));
+            }
         }
     }
 }
@@ -717,8 +784,12 @@ static void attitude_step(bool in_flight)
         quat_from_matrix(s_att.R, s_att.q);
     }
     float wr = 0.0f, wp = 0.0f, wy = 0.0f;
-    if (s_ins.getAngularRate(wr, wp, wy))
+    if (s_ins.getAngularRate(wr, wp, wy)) {
+        s_att.w_body_dps[0] =  wr;
+        s_att.w_body_dps[1] = -wp;
+        s_att.w_body_dps[2] = -wy;
         s_att.w_abs_dps = fabsf(wr) + fabsf(wp) + fabsf(wy);
+    }
 
     float an = 0.0f, ae = 0.0f, ad = 0.0f;
     if (s_ins.getAccelerationNED(an, ae, ad)) {
@@ -752,9 +823,12 @@ static void attitude_step(bool in_flight)
     s_fusion.getLinearAcceleration(ab[0], ab[1], ab[2], ACCEL_UNIT_MS2);
     for (uint8_t i = 0; i < 3; i++)
         s_att.a_pad[i] = s_att.R[i][0]*ab[0] + s_att.R[i][1]*ab[1] + s_att.R[i][2]*ab[2];
-    s_att.a_valid   = true;
-    s_att.w_abs_dps = fabsf((float)s_fusion.lastGx) + fabsf((float)s_fusion.lastGy) + fabsf((float)s_fusion.lastGz);
-    s_att.hz        = s_fusion.getActualFusionHz();
+    s_att.a_valid       = true;
+    s_att.w_body_dps[0] = (float)s_fusion.lastGx;
+    s_att.w_body_dps[1] = (float)s_fusion.lastGy;
+    s_att.w_body_dps[2] = (float)s_fusion.lastGz;
+    s_att.w_abs_dps     = fabsf(s_att.w_body_dps[0]) + fabsf(s_att.w_body_dps[1]) + fabsf(s_att.w_body_dps[2]);
+    s_att.hz            = s_fusion.getActualFusionHz();
 #endif
 }
 
@@ -918,6 +992,8 @@ static void enter_state(daucus_state_t next, uint32_t now_ms)
     case DAUCUS_ST_ARMED:
         s_trh_was_in = (digitalRead(DAUCUS_PIN_TRH) == HIGH);
         s_flags &= (uint16_t)~DAUCUS_FL_APOGEE_TO;
+        daucus_tvc_reset(&s_tvc);
+        if (tvc_enabled()) tvc_center();
         servo_lock_parachute();
         estimator_set_pad_ref(s_last_pressure, s_last_temp_c);
         daucus_apogee_reset(&s_apogee);
@@ -930,6 +1006,7 @@ static void enter_state(daucus_state_t next, uint32_t now_ms)
         break;
     case DAUCUS_ST_ASCENT:
         s_launch_ms = now_ms;
+        daucus_tvc_reset(&s_tvc);
         daucus_apogee_reset(&s_apogee);
         if (!s_logging) log_start();
         if (s_exp_present && PRM(EXP_AUTO_REC) > 0.5f && !(s_flags & DAUCUS_FL_EXP_REC))
@@ -937,6 +1014,8 @@ static void enter_state(daucus_state_t next, uint32_t now_ms)
         break;
     case DAUCUS_ST_APOGEE:
         s_apogee_ms = now_ms;
+        daucus_tvc_reset(&s_tvc);
+        if (tvc_enabled()) tvc_center();
         servo_deploy_parachute(now_ms);
         break;
     case DAUCUS_ST_DESCENT:
@@ -949,6 +1028,9 @@ static void enter_state(daucus_state_t next, uint32_t now_ms)
         break;
     case DAUCUS_ST_TEST:
         log_stop();
+        daucus_tvc_reset(&s_tvc);
+        s_tvc_circle_on = false;
+        if (tvc_enabled()) tvc_center();
         break;
     default:
         break;
@@ -1144,14 +1226,37 @@ static void usb_handle_cmd(char *line)
         } else if (a1 && a2) {
             const int ch = atoi(a1);
             const int us = atoi(a2);
-            if (ch < 1 || ch > 2 || us < 500 || us > 2500) {
+            if (ch < 1 || ch > 4 || us < 500 || us > 2500) {
                 Serial.println("ERR SERVO range");
             } else {
+                s_tvc_circle_on = false;
                 servo_write_ch((uint8_t)ch, (uint16_t)us);
                 Serial.printf("OK SERVO %d %d\n", ch, us);
             }
         } else {
             Serial.println("ERR SERVO syntax");
+        }
+        return;
+    }
+    if (!strcmp(cmd, "TVC")) {
+        if (s_state != DAUCUS_ST_TEST) {
+            Serial.println("ERR TVC requires TEST mode");
+            return;
+        }
+        if (a1 && !strcmp(a1, "CENTER")) {
+            s_tvc_circle_on = false;
+            tvc_apply_deg(0.0f, 0.0f);
+            Serial.println("OK TVC CENTER");
+        } else if (a1 && !strcmp(a1, "CIRCLE")) {
+            s_tvc_circle_t0 = millis();
+            s_tvc_circle_on = true;
+            Serial.println("OK TVC CIRCLE");
+        } else if (a1 && a2) {
+            s_tvc_circle_on = false;
+            tvc_apply_deg((float)atof(a1), (float)atof(a2));
+            Serial.printf("OK TVC %.2f %.2f\n", (double)s_tvc.cmd_x_deg, (double)s_tvc.cmd_y_deg);
+        } else {
+            Serial.println("ERR TVC syntax");
         }
         return;
     }
@@ -1395,7 +1500,7 @@ static void usb_emit_telemetry(uint32_t now_ms, float acc_g)
             "\"q\":[%.4f,%.4f,%.4f,%.4f],\"rpy\":[%.1f,%.1f,%.1f],"
             "\"maxh\":%.2f,\"ag\":%.2f,\"bp\":%.1f,\"temp\":%.1f,\"hz\":%.0f,"
             "\"gps\":[%ld,%ld,%.1f,%u,%u,%.1f],"
-            "\"srv\":[%u,%u,%d],\"trh\":%d,"
+            "\"srv\":[%u,%u,%d,%u],\"tvc\":[%.2f,%.2f,%u,%d],\"trh\":%d,"
             "\"lora\":[%d,%lu],\"fs\":[%d,%lu,%lu,%u,%lu]}\n",
             (unsigned long)now_ms, (unsigned long)flt_ms, DAUCUS_FW_VERSION,
             (unsigned)s_state, (unsigned)s_flags,
@@ -1408,7 +1513,8 @@ static void usb_emit_telemetry(uint32_t now_ms, float acc_g)
             (double)s_last_pressure, (double)s_last_temp_c, (double)s_att.hz,
             (long)s_gps.lat_1e7, (long)s_gps.lon_1e7, (double)s_gps.alt_msl_m,
             (unsigned)s_gps.sats, (unsigned)s_gps.fix, (double)(s_gps.hdop_x10 * 0.1f),
-            (unsigned)s_servo1_us, (unsigned)s_servo2_us, s_chute_deployed ? 1 : 0,
+            (unsigned)s_servo1_us, (unsigned)s_servo2_us, s_chute_deployed ? 1 : 0, (unsigned)s_chute_us,
+            (double)s_tvc.cmd_x_deg, (double)s_tvc.cmd_y_deg, (unsigned)s_tvc.active, tvc_enabled() ? 1 : 0,
             (s_flags & DAUCUS_FL_TRH_IN) ? 1 : 0,
             s_lora_ok ? 1 : 0, (unsigned long)s_lora_tx_count,
             s_fs_ok ? 1 : 0, (unsigned long)(info.usedBytes / 1024u),
@@ -1440,18 +1546,22 @@ void setup()
 {
     Serial.begin(115200);
     pinMode(DAUCUS_PIN_TRH, INPUT);
-    pinMode(DAUCUS_PIN_BUZZER, OUTPUT);
 
-    s_rgb.begin();
-    s_rgb.setBrightness(60);
-    rgb_set(40, 0, 60);
-
-    // Mount internal XIAO RP2350 LittleFS flash partition
+    // Mount internal XIAO RP2350 LittleFS flash partition first so we know TVC/servo pin map
     s_fs_ok = LittleFS.begin();
     if (s_fs_ok) s_flags |= DAUCUS_FL_FLASH_OK;
     params_load();
+    daucus_tvc_reset(&s_tvc);
 
-    // Put parachute servo immediately into locked position
+    if (buzz_pin_free()) pinMode(DAUCUS_PIN_BUZZER, OUTPUT);
+    if (rgb_pin_free()) {
+        s_rgb.begin();
+        s_rgb.setBrightness(60);
+        rgb_set(40, 0, 60);
+    }
+
+    // Center TVC gimbal (if enabled) and put parachute servo into locked position
+    if (tvc_enabled()) tvc_center();
     servo_lock_parachute();
 
     // Initialize TriSensePro + INS
@@ -1492,13 +1602,14 @@ void loop()
                             s_state == DAUCUS_ST_DESCENT);
     attitude_step(in_flight);
 
+    float kf_dt = 1.0f / (float)NAV_RATE_HZ;
     if (s_att.fresh && s_att.a_valid) {
-        const float dt = (last_kf_us != 0) ? (float)(uint32_t)(now_us - last_kf_us) * 1e-6f
-                                           : (1.0f / (float)NAV_RATE_HZ);
+        kf_dt = (last_kf_us != 0) ? (float)(uint32_t)(now_us - last_kf_us) * 1e-6f
+                                  : (1.0f / (float)NAV_RATE_HZ);
         last_kf_us = now_us;
-        daucus_kf_predict(&s_kx, s_att.a_pad[0], dt, 0.35f, 0.02f);
-        daucus_kf_predict(&s_ky, s_att.a_pad[1], dt, 0.35f, 0.02f);
-        daucus_kf_predict(&s_kz, s_att.a_pad[2], dt, 0.35f, 0.02f);
+        daucus_kf_predict(&s_kx, s_att.a_pad[0], kf_dt, 0.35f, 0.02f);
+        daucus_kf_predict(&s_ky, s_att.a_pad[1], kf_dt, 0.35f, 0.02f);
+        daucus_kf_predict(&s_kz, s_att.a_pad[2], kf_dt, 0.35f, 0.02f);
         daucus_kf_clamp_bias(&s_kx, 1.5f);
         daucus_kf_clamp_bias(&s_ky, 1.5f);
         daucus_kf_clamp_bias(&s_kz, 1.5f);
@@ -1512,6 +1623,30 @@ void loop()
     }
 
     const float acc_g = accel_mag_g();
+
+    // 1b. 200 Hz TVC attitude PID controller (when tvc.enable == 1)
+    if (tvc_enabled()) {
+        s_flags |= DAUCUS_FL_TVC_EN;
+        if (s_att.fresh && s_state != DAUCUS_ST_TEST) {
+            daucus_tvc_cfg_t tcfg;
+            tcfg.kp           = PRM(TVC_KP);
+            tcfg.ki           = PRM(TVC_KI);
+            tcfg.kd           = PRM(TVC_KD);
+            tcfg.max_deg      = PRM(TVC_MAX_DEG);
+            tcfg.i_max_deg    = PRM(TVC_I_MAX_DEG);
+            tcfg.min_g        = PRM(TVC_MIN_G);
+            tcfg.target_x_deg = PRM(TVC_TARGET_X);
+            tcfg.target_y_deg = PRM(TVC_TARGET_Y);
+            tcfg.mount_mode   = (uint8_t)lrintf(PRM(MOUNT_MODE));
+            daucus_tvc_step(&s_tvc, &tcfg, s_att.R, s_att.w_body_dps, acc_g,
+                            (s_state == DAUCUS_ST_ASCENT) ? 1 : 0, kf_dt, now_ms);
+            tvc_apply_deg(s_tvc.cmd_x_deg, s_tvc.cmd_y_deg);
+        }
+        if (s_tvc.active) s_flags |= DAUCUS_FL_TVC_ACT;
+        else              s_flags &= (uint16_t)~DAUCUS_FL_TVC_ACT;
+    } else {
+        s_flags &= (uint16_t)~(DAUCUS_FL_TVC_EN | DAUCUS_FL_TVC_ACT);
+    }
 
     // 2. Barometer at 50 Hz
     if ((uint32_t)(now_ms - last_baro_ms) >= (1000u / BARO_RATE_HZ)) {
@@ -1594,6 +1729,8 @@ void loop()
         p.exp_rms_uv   = best_rms;
         p.exp_freq_x10 = best_f;
         p.gps_hdop_x10 = s_gps.hdop_x10;
+        p.tvc_x_ddeg   = clamp_i16(s_tvc.cmd_x_deg * 10.0f);
+        p.tvc_y_ddeg   = clamp_i16(s_tvc.cmd_y_deg * 10.0f);
         daucus_tlm_seal(&p);
 
         const float hz = in_flight ? PRM(LORA_FLIGHT_HZ) : PRM(LORA_GROUND_HZ);
@@ -1634,6 +1771,8 @@ void loop()
         rec.exp_freq_x10   = s_exp_present ? s_exp_st.freq_hz_x10[0] : 0u;
         rec.gps_sats       = s_gps.sats;
         rec.servo_deployed = s_chute_deployed ? 1u : 0u;
+        rec.tvc_x_ddeg     = clamp_i16(s_tvc.cmd_x_deg * 10.0f);
+        rec.tvc_y_ddeg     = clamp_i16(s_tvc.cmd_y_deg * 10.0f);
         daucus_log_seal(&rec);
         log_append(&rec);
     }

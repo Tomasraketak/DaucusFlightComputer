@@ -52,6 +52,7 @@ from daucus_widgets import (
     QSS, Card, RocketView, TiltBubble, PadMap, StripChart,
     button, chip, label, set_chip, attitude_summary, pad_quaternion,
 )
+from diag_tvc import TvcSimTab
 try:
     from calib_fit import fit_accel, fit_mag, sphere_coverage
 except ImportError:
@@ -88,6 +89,8 @@ FL_EXP_OK   = 1 << 8
 FL_EXP_REC  = 1 << 9
 FL_CHUTE    = 1 << 10
 FL_TRH_IN   = 1 << 11
+FL_TVC_EN   = 1 << 14
+FL_TVC_ACT  = 1 << 15
 
 GAIN_LABELS = ["1×", "2×", "4×", "8×", "16×", "32×", "64×", "128×"]
 RATE_LABELS = ["40 SPS", "90 SPS", "180 SPS", "350 SPS", "660 SPS", "1200 SPS", "2000 SPS (Turbo)"]
@@ -103,17 +106,31 @@ PARAM_HELP = {
     "flt.apogee_backup_s": "Záložní časovač vypuštění padáku od startu [s] (0 = vypnuto).",
     "flt.landed_hold_s":   "Doba klidu po dopadu pro přepnutí do LANDED [s].",
     "flt.trh_mode":        "Režim trhací pojistky (GPIO26): 0=vyp, 1=detekce startu, 2=RBF zastrčení.",
-    "srv.pin":             "GPIO pin padákového serva: 9 (kanál 1) nebo 7 (kanál 2).",
+    "srv.pin":             "GPIO pin padákového serva: 9/7 (klasika), 28/27 (TVC režim), 0=bez serva.",
     "srv.lock_us":         "Šířka pulzu serva v poloze ZAJIŠTĚNO [µs].",
     "srv.deploy_us":       "Šířka pulzu serva v poloze VYPUŠTĚNO [µs].",
     "srv.aux_lock_us":     "Pomocné servo: zajištěno [µs].",
     "srv.aux_deploy_us":   "Pomocné servo: vypuštěno [µs].",
     "srv.hold_s":          "Jak dlouho po přistání držet servo pod napětím [s] (0 = stále).",
+    "tvc.enable":          "1 = režim TVC rakety (GPIO9=TVC X, GPIO7=TVC Y, padák na srv.pin=28/27/0).",
+    "tvc.kp":              "Proporcionální zisk PID regulátoru TVC [° trysky / ° náklonu].",
+    "tvc.ki":              "Integrační zisk PID regulátoru TVC [1/s] (vyrovnává nesouosost tahu).",
+    "tvc.kd":              "Derivační zisk PID regulátoru TVC [s] (tlumí úhlovou rychlost z gyra).",
+    "tvc.max_deg":         "Maximální výchylka trysky TVC v každé ose [°].",
+    "tvc.i_max_deg":       "Omezení integrační složky (anti-windup) [°].",
+    "tvc.min_g":           "Minimální zrychlení pro aktivní TVC řízení [g] (pod ním se tryska vycentruje).",
+    "tvc.x_trim_us":       "Středový (neutrální) pulz serva TVC X (GPIO9) [µs].",
+    "tvc.y_trim_us":       "Středový (neutrální) pulz serva TVC Y (GPIO7) [µs].",
+    "tvc.us_per_deg":      "Převod µs pulzu serva na 1° skutečné výchylky trysky.",
+    "tvc.x_sign":          "Znaménko osy TVC X (+1 nebo −1). ŠPATNÉ ZNAMÉNKO = KLADNÁ ZPĚTNÁ VAZBA!",
+    "tvc.y_sign":          "Znaménko osy TVC Y (+1 nebo −1). ŠPATNÉ ZNAMÉNKO = KLADNÁ ZPĚTNÁ VAZBA!",
+    "tvc.target_x_deg":    "Cílový náklon rakety na východ [°] (0 = svisle).",
+    "tvc.target_y_deg":    "Cílový náklon rakety na sever [°] (0 = svisle).",
     "nav.gps_latency_ms":  "Zpoždění GPS LK76 pro dopřednou kompenzaci v Kalmanu [ms].",
     "nav.pad_lat_deg":     "Zeměpisná šířka rampy [°] (0 = automaticky při zastrčení).",
     "nav.pad_lon_deg":     "Zeměpisná délka rampy [°] (0 = automaticky při zastrčení).",
     "nav.mag_decl_deg":    "Magnetická deklinace lokality [° východně] (ČR ≈ 5.6°).",
-    "nav.mount_mode":      "Orientace desky TriSensePro (0 = -Y nahoru).",
+    "nav.mount_mode":      "Orientace desky TriSensePro (0 = -Y nahoru, 1 = +Z, 2 = +Y, 3 = +X).",
     "lora.freq_mhz":       "Nosná frekvence LoRa Ra-02 [MHz] (výchozí 433.0).",
     "lora.tx_dbm":         "Vysílací výkon LoRa [dBm] (Ra-02 max 18 dBm).",
     "lora.flight_hz":      "Frekvence telemetrie LoRa za letu [Hz].",
@@ -199,16 +216,17 @@ class SerialWorker(QtCore.QObject):
 
     def _run_demo(self):
         self.status_changed.emit(True, "DEMO simulace (bez HW)")
-        self.line_rx.emit("OK PONG Daucus_FC fw=100")
+        self.line_rx.emit("OK PONG Daucus_FC fw=110")
         t0 = time.monotonic()
         st = 1  # IDLE
         t_launch = None
-        srv1, srv2 = 1000, 1000
+        srv1, srv2 = 1500, 1500
         dep = 0
         exp_rec = 0
         raw_on = False
         lora_n = 0
         max_h = 0.0
+        tvc_x, tvc_y = 0.0, 0.0
         params = {
             "flt.launch_g": (3.0, 3.0, 1.5, 15.0),
             "flt.apogee_min_s": (1.5, 1.5, 0.3, 10.0),
@@ -217,9 +235,21 @@ class SerialWorker(QtCore.QObject):
             "flt.apogee_vz_mps": (0.5, 0.5, -5.0, 5.0),
             "flt.apogee_backup_s": (20.0, 20.0, 0.0, 120.0),
             "flt.trh_mode": (1.0, 1.0, 0.0, 2.0),
-            "srv.pin": (9.0, 9.0, 7.0, 9.0),
+            "srv.pin": (28.0, 9.0, 0.0, 28.0),
             "srv.lock_us": (1000.0, 1000.0, 500.0, 2500.0),
             "srv.deploy_us": (2000.0, 2000.0, 500.0, 2500.0),
+            "tvc.enable": (1.0, 0.0, 0.0, 1.0),
+            "tvc.kp": (0.72, 0.60, 0.0, 10.0),
+            "tvc.ki": (0.48, 0.15, 0.0, 10.0),
+            "tvc.kd": (0.19, 0.12, 0.0, 5.0),
+            "tvc.max_deg": (7.0, 7.0, 1.0, 20.0),
+            "tvc.i_max_deg": (3.0, 3.0, 0.0, 15.0),
+            "tvc.min_g": (1.5, 1.5, 0.5, 5.0),
+            "tvc.x_trim_us": (1500.0, 1500.0, 800.0, 2200.0),
+            "tvc.y_trim_us": (1500.0, 1500.0, 800.0, 2200.0),
+            "tvc.us_per_deg": (25.0, 25.0, 2.0, 120.0),
+            "tvc.x_sign": (1.0, 1.0, -1.0, 1.0),
+            "tvc.y_sign": (1.0, 1.0, -1.0, 1.0),
             "lora.freq_mhz": (433.0, 433.0, 430.0, 440.0),
             "lora.tx_dbm": (17.0, 17.0, 2.0, 20.0),
             "exp.auto_rec": (1.0, 1.0, 0.0, 1.0),
@@ -236,7 +266,7 @@ class SerialWorker(QtCore.QObject):
                     srv1 = int(params["srv.lock_us"][0])
                     self.line_rx.emit("OK ARMED (demo start za 2 s)")
                 elif c == "DISARM":
-                    st, t_launch, dep, exp_rec = 1, None, 0, 0
+                    st, t_launch, dep, exp_rec, tvc_x, tvc_y = 1, None, 0, 0, 0.0, 0.0
                     self.line_rx.emit("OK IDLE")
                 elif c.startswith("TEST"):
                     st = 7 if c.endswith("1") else 1
@@ -247,6 +277,15 @@ class SerialWorker(QtCore.QObject):
                 elif c == "SERVO DEPLOY":
                     srv1, dep = int(params["srv.deploy_us"][0]), 1
                     self.line_rx.emit("OK SERVO DEPLOY")
+                elif c.startswith("TVC "):
+                    parts = c.split()
+                    if parts[1] == "CENTER":
+                        tvc_x = tvc_y = 0.0
+                    elif parts[1] == "CIRCLE":
+                        tvc_x, tvc_y = 5.0, 0.0
+                    elif len(parts) == 3:
+                        tvc_x, tvc_y = float(parts[1]), float(parts[2])
+                    self.line_rx.emit(f"OK {c}")
                 elif c.startswith("SERVO "):
                     parts = c.split()
                     if len(parts) == 3:
@@ -281,8 +320,8 @@ class SerialWorker(QtCore.QObject):
                 elif c == "PARAM SAVE":
                     self.line_rx.emit("OK PARAM SAVED")
                 elif c == "LOG LIST":
-                    self.line_rx.emit('LOGINFO {"used_kb":42,"total_kb":1024,"rec_sz":72}')
-                    self.line_rx.emit("LOGFILE flt_001.bin 21600 300")
+                    self.line_rx.emit('LOGINFO {"used_kb":42,"total_kb":1024,"rec_sz":76}')
+                    self.line_rx.emit("LOGFILE flt_001.bin 22800 300")
                     self.line_rx.emit("LOGLIST END")
                 else:
                     self.line_rx.emit(f"OK {c}")
@@ -295,30 +334,37 @@ class SerialWorker(QtCore.QObject):
             az = 0.8
             tf_ms = 0
             flutter_amp = 12.0
+            tvc_en = int(params["tvc.enable"][0] > 0.5)
+            tvc_act = 0
 
             if st == 2 and t_launch and now >= t_launch:
                 st = 3
             if st in (3, 4, 5) and t_launch:
                 tf = now - t_launch
                 tf_ms = int(tf * 1000)
-                if tf < 2.2:  # motor burn
+                if tf < 2.2:  # motor burn (TVC active!)
                     ag = 6.2
                     vz = 52.0 * tf
                     pz = 0.5 * 52.0 * tf * tf
-                    px = 1.2 * tf * tf
-                    py = 0.8 * tf * tf
-                    vx, vy = 2.4 * tf, 1.6 * tf
-                    tilt = 0.08 + 0.05 * math.sin(tf * 4.0)
+                    px = 0.8 * tf * tf
+                    py = 0.5 * tf * tf
+                    vx, vy = 1.6 * tf, 1.0 * tf
+                    tilt = 0.07 * math.exp(-tf * 1.4) * math.cos(tf * 6.0)
+                    if tvc_en:
+                        tvc_act = 1
+                        tvc_x = round(-3.5 * math.exp(-tf * 1.3) * math.cos(tf * 6.0) + 0.6, 2)
+                        tvc_y = round(2.0 * math.exp(-tf * 1.5) * math.sin(tf * 5.0), 2)
                     flutter_amp = 420.0 if tf > 1.2 else 110.0
                 elif tf < 10.5:  # coast to apogee
                     tc = tf - 2.2
+                    tvc_x = tvc_y = 0.0
                     vz = 114.4 - 13.8 * tc
                     pz = 125.8 + 114.4 * tc - 6.9 * tc * tc
-                    px = 5.8 + 5.3 * tc
-                    py = 3.9 + 3.5 * tc
-                    vx, vy = 5.3, 3.5
+                    px = 3.9 + 3.5 * tc
+                    py = 2.4 + 2.2 * tc
+                    vx, vy = 3.5, 2.2
                     ag = 0.35
-                    tilt = 0.14 + 0.08 * tc
+                    tilt = 0.10 + 0.06 * tc
                     flutter_amp = max(25.0, 320.0 * math.exp(-tc * 0.7))
                     if vz <= 0.0:
                         st = 4
@@ -327,10 +373,11 @@ class SerialWorker(QtCore.QObject):
                 else:  # descent on parachute
                     td = tf - 10.5
                     st = 5
+                    tvc_x = tvc_y = 0.0
                     vz = -6.2
                     pz = max(0.0, 598.0 - 6.2 * td)
-                    px = 50.0 + 1.8 * td
-                    py = 33.0 + 1.2 * td
+                    px = 33.0 + 1.8 * td
+                    py = 20.0 + 1.2 * td
                     vx, vy = 1.8, 1.2
                     ag = 1.0
                     tilt = 0.25 * math.sin(td * 2.5)
@@ -339,7 +386,7 @@ class SerialWorker(QtCore.QObject):
                         st, exp_rec = 6, 0
                 max_h = max(max_h, pz)
             elif st == 6:
-                px, py, pz = 220.0, 145.0, 0.0
+                px, py, pz = 180.0, 120.0, 0.0
 
             q = pad_quaternion(abs(tilt), az, now * 0.2)
             fl = FL_IMU | FL_BARO | FL_MAG | FL_GPS_FIX | FL_INS_FULL | FL_LORA | FL_FLASH | FL_EXP_OK
@@ -349,10 +396,14 @@ class SerialWorker(QtCore.QObject):
                 fl |= FL_EXP_REC
             if dep:
                 fl |= FL_CHUTE
+            if tvc_en:
+                fl |= FL_TVC_EN
+            if tvc_act:
+                fl |= FL_TVC_ACT
             lora_n += 1
 
             s_pkt = {
-                "t": t_ms, "tf": tf_ms, "fw": 100, "st": st, "fl": fl,
+                "t": t_ms, "tf": tf_ms, "fw": 110, "st": st, "fl": fl,
                 "p": [round(px, 2), round(py, 2), round(pz, 2)],
                 "v": [round(vx, 2), round(vy, 2), round(vz, 2)],
                 "a": [0.0, 0.0, round((ag - 1.0) * 9.81, 2)],
@@ -363,7 +414,8 @@ class SerialWorker(QtCore.QObject):
                 "temp": 21.4, "hz": 200,
                 "gps": [int((49.19506 + py / 111111.0) * 1e7), int((16.60684 + px / 72800.0) * 1e7),
                         round(230.0 + pz, 1), 11, 3, 0.9],
-                "srv": [srv1, srv2, dep], "trh": 0 if st >= 3 else 1,
+                "srv": [srv1, srv2, dep, 1000], "tvc": [tvc_x, tvc_y, tvc_act, tvc_en],
+                "trh": 0 if st >= 3 else 1,
                 "lora": [1, lora_n], "fs": [1, 48, 1024, 2, lora_n * 2],
             }
             self.line_rx.emit("S " + json.dumps(s_pkt))
@@ -441,8 +493,10 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         vbox.addWidget(self._build_header())
 
         self.tabs = QtWidgets.QTabWidget()
+        self.tvc_tab = TvcSimTab(self)
         self.tabs.addTab(self._build_overview_tab(), "Přehled a let")
-        self.tabs.addTab(self._build_servo_tab(), "Servo a testy")
+        self.tabs.addTab(self._build_servo_tab(), "Servo & TVC testy")
+        self.tabs.addTab(self.tvc_tab, "TVC & PID Simulátor")
         self.tabs.addTab(self._build_exp_tab(), "Experiment (Flutter)")
         self.tabs.addTab(self._build_calib_tab(), "Kalibrace")
         self.tabs.addTab(self._build_log_tab(), "Letový záznam (Flash)")
@@ -472,7 +526,7 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
 
         top = QtWidgets.QHBoxLayout()
         top.addWidget(label("DAUCUS", "wordAccent"))
-        top.addWidget(label("· Avionika & Telemetrie", "title"))
+        top.addWidget(label("· Avionika, TVC & Telemetrie", "title"))
         top.addSpacing(16)
         self.conn_lbl = label("Odpojeno", "muted")
         top.addWidget(self.conn_lbl)
@@ -495,6 +549,7 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         chips = QtWidgets.QHBoxLayout()
         chips.setSpacing(8)
         self.c_state = chip("STAV: —")
+        self.c_tvc   = chip("TVC: VYP")
         self.c_imu   = chip("IMU/BARO/MAG")
         self.c_gps   = chip("GPS: —")
         self.c_lora  = chip("LoRa: —")
@@ -502,7 +557,7 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         self.c_exp   = chip("EXPERIMENT: nepřipojen")
         self.c_chute = chip("PADÁK: ZAJIŠTĚN")
         self.c_trh   = chip("TRH: —")
-        for c in (self.c_state, self.c_imu, self.c_gps, self.c_lora,
+        for c in (self.c_state, self.c_tvc, self.c_imu, self.c_gps, self.c_lora,
                   self.c_flash, self.c_exp, self.c_chute, self.c_trh):
             chips.addWidget(c)
         chips.addStretch(1)
@@ -555,7 +610,7 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         kg.addWidget(self.k_gps, 2, 1, 1, 3)
         kg.addWidget(label("Barometr:", "muted"), 3, 0)
         kg.addWidget(self.k_baro, 3, 1, 1, 3)
-        kg.addWidget(label("LoRa / Stav:", "muted"), 4, 0)
+        kg.addWidget(label("LoRa / TVC:", "muted"), 4, 0)
         kg.addWidget(self.k_lora, 4, 1, 1, 3)
         c_kpi.lay.addLayout(kg)
 
@@ -588,30 +643,75 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         grid.setColumnStretch(1, 6)
         return w
 
-    # ------------------------------------------------------------ Tab 2: Servo & Test
+    # ------------------------------------------------------------ Tab 2: Servo & TVC Test
     def _build_servo_tab(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(12)
 
-        c_mode = Card("Bezpečnostní TEST režim", "Ovládání serv vyžaduje aktivní TEST režim")
+        c_mode = Card("Bezpečnostní TEST režim", "Ovládání serv a TVC vyžaduje aktivní TEST režim")
         r = QtWidgets.QHBoxLayout()
         self.b_test_on = button("Zapnout TEST režim", "primary")
         self.b_test_on.clicked.connect(lambda: self._cmd("TEST 1"))
         self.b_test_off = button("Ukončit TEST režim")
         self.b_test_off.clicked.connect(lambda: self._cmd("TEST 0"))
+        b_tvc_on = button("Režim TVC ZAP", "", "Přepne Daucus na TVC raketu (GPIO9=TVC X, GPIO7=TVC Y, padák=GPIO28)")
+        b_tvc_on.clicked.connect(lambda: (self._cmd("PARAM SET tvc.enable 1"), self._cmd("PARAM SAVE")))
+        b_tvc_off = button("Klasická raketa (TVC VYP)", "", "Klasický režim bez TVC (GPIO9=padák)")
+        b_tvc_off.clicked.connect(lambda: (self._cmd("PARAM SET tvc.enable 0"), self._cmd("PARAM SAVE")))
         self.srv_trh_lbl = label("Trhací pojistka (TRH / GPIO26): —", "value")
-        r.addWidget(self.b_test_on)
-        r.addWidget(self.b_test_off)
-        r.addSpacing(20)
+        for b in (self.b_test_on, self.b_test_off, b_tvc_on, b_tvc_off):
+            r.addWidget(b)
+        r.addSpacing(12)
         r.addWidget(self.srv_trh_lbl)
         r.addStretch(1)
         c_mode.lay.addLayout(r)
         lay.addWidget(c_mode)
 
-        # Servo 1 (Primary Parachute)
-        c_s1 = Card("Servo 1 — Vypouštění padáku (GPIO9 / SR1_5V1 kanál 1)", "Nastavení a test polohy ZAJIŠTĚNO / VYPUŠTĚNO")
+        # TVC Gimbal Test Card
+        c_tvc = Card("TVC Gimbal — Test a kalibrace neutrálu (GPIO9 = TVC X, GPIO7 = TVC Y)",
+                     "Výchylka ve stupních · Kruhový test · Uložení trimů")
+        rt1 = QtWidgets.QHBoxLayout()
+        self.sl_tx = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        self.sl_tx.setRange(-150, 150)  # 0.1 deg steps -> -15..+15 deg
+        self.sl_tx.setValue(0)
+        self.lbl_tx = label("0.0°", "value")
+        self.sl_tx.valueChanged.connect(lambda v: self.lbl_tx.setText(f"{v*0.1:+.1f}°"))
+        self.sl_tx.sliderReleased.connect(lambda: self._cmd(f"TVC {self.sl_tx.value()*0.1:.1f} {self.sl_ty.value()*0.1:.1f}"))
+
+        self.sl_ty = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        self.sl_ty.setRange(-150, 150)
+        self.sl_ty.setValue(0)
+        self.lbl_ty = label("0.0°", "value")
+        self.sl_ty.valueChanged.connect(lambda v: self.lbl_ty.setText(f"{v*0.1:+.1f}°"))
+        self.sl_ty.sliderReleased.connect(lambda: self._cmd(f"TVC {self.sl_tx.value()*0.1:.1f} {self.sl_ty.value()*0.1:.1f}"))
+
+        rt1.addWidget(label("TVC X:", "muted"))
+        rt1.addWidget(self.sl_tx, 1)
+        rt1.addWidget(self.lbl_tx)
+        rt1.addSpacing(16)
+        rt1.addWidget(label("TVC Y:", "muted"))
+        rt1.addWidget(self.sl_ty, 1)
+        rt1.addWidget(self.lbl_ty)
+        c_tvc.lay.addLayout(rt1)
+
+        rt2 = QtWidgets.QHBoxLayout()
+        for txt, fn, kind in (
+            ("Vycentrovat (0°, 0°)", self._tvc_center_btn, ""),
+            ("Kruhový test TVC (2.5 s)", lambda: self._cmd("TVC CIRCLE"), "primary"),
+            ("Uložit S1 jako X trim", self._save_tvc_x_trim, ""),
+            ("Uložit S2 jako Y trim", self._save_tvc_y_trim, ""),
+        ):
+            b = button(txt, kind)
+            b.clicked.connect(fn)
+            rt2.addWidget(b)
+        rt2.addStretch(1)
+        c_tvc.lay.addLayout(rt2)
+        lay.addWidget(c_tvc)
+
+        # Servo 1 (Primary Parachute / TVC X raw us)
+        c_s1 = Card("Servo 1 (GPIO9) & Padák", "Přímý pulz µs · Nastavení polohy ZAJIŠTĚNO / VYPUŠTĚNO")
         r1 = QtWidgets.QHBoxLayout()
         self.sl_s1 = QtWidgets.QSlider(Qt.Orientation.Horizontal)
         self.sl_s1.setRange(500, 2500)
@@ -619,7 +719,7 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         self.lbl_s1 = label("1000 µs", "value")
         self.sl_s1.valueChanged.connect(lambda v: self.lbl_s1.setText(f"{v} µs"))
         self.sl_s1.sliderReleased.connect(lambda: self._cmd(f"SERVO 1 {self.sl_s1.value()}"))
-        r1.addWidget(label("Pulz:", "muted"))
+        r1.addWidget(label("Pulz S1:", "muted"))
         r1.addWidget(self.sl_s1, 1)
         r1.addWidget(self.lbl_s1)
         c_s1.lay.addLayout(r1)
@@ -643,11 +743,11 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         r2 = QtWidgets.QHBoxLayout()
         self.sl_s2 = QtWidgets.QSlider(Qt.Orientation.Horizontal)
         self.sl_s2.setRange(500, 2500)
-        self.sl_s2.setValue(1000)
-        self.lbl_s2 = label("1000 µs", "value")
+        self.sl_s2.setValue(1500)
+        self.lbl_s2 = label("1500 µs", "value")
         self.sl_s2.valueChanged.connect(lambda v: self.lbl_s2.setText(f"{v} µs"))
         self.sl_s2.sliderReleased.connect(lambda: self._cmd(f"SERVO 2 {self.sl_s2.value()}"))
-        r2.addWidget(label("Servo 2:", "muted"))
+        r2.addWidget(label("Pulz S2:", "muted"))
         r2.addWidget(self.sl_s2, 1)
         r2.addWidget(self.lbl_s2)
         c_s2.lay.addLayout(r2)
@@ -852,7 +952,7 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         self.lc_alt = StripChart("Let: Výška", ["h [m]"], "m", maxlen=5000)
         self.lc_vel = StripChart("Let: Rychlost", ["vz", "vx", "vy"], "m/s", maxlen=5000)
         self.lc_acc = StripChart("Let: Zrychlení", ["az", "ax", "ay"], "m/s²", maxlen=5000)
-        self.lc_exp = StripChart("Let: Flutter RMS", ["RMS [µV]"], "µV", maxlen=5000)
+        self.lc_exp = StripChart("Let: TVC & Flutter", ["TVC X [°]", "TVC Y [°]", "Flutter/100"], "", maxlen=5000)
         pg.addWidget(self.lc_alt, 0, 0)
         pg.addWidget(self.lc_vel, 0, 1)
         pg.addWidget(self.lc_acc, 1, 0)
@@ -972,6 +1072,19 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         self._cmd(f"PARAM SET srv.deploy_us {v}")
         self._cmd("PARAM SAVE")
 
+    def _tvc_center_btn(self):
+        self.sl_tx.setValue(0)
+        self.sl_ty.setValue(0)
+        self._cmd("TVC CENTER")
+
+    def _save_tvc_x_trim(self):
+        self._cmd(f"PARAM SET tvc.x_trim_us {self.sl_s1.value()}")
+        self._cmd("PARAM SAVE")
+
+    def _save_tvc_y_trim(self):
+        self._cmd(f"PARAM SET tvc.y_trim_us {self.sl_s2.value()}")
+        self._cmd("PARAM SAVE")
+
     def _clear_live_charts(self):
         self._t0_chart = None
         self.ch_alt.clear()
@@ -994,7 +1107,7 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         self._lora_csv_writer.writerow(
             ["seq", "t_ms", "state", "flags", "px", "py", "pz", "max_alt", "vx", "vy", "vz",
              "accel_g", "pressure_pa", "temp_c", "lat_deg", "lon_deg", "sats", "hdop",
-             "exp_rms_uv", "exp_freq_hz", "rssi", "snr"]
+             "tvc_x_deg", "tvc_y_deg", "exp_rms_uv", "exp_freq_hz", "rssi", "snr"]
         )
         self.b_rec_lora.setText("Zastavit LoRa CSV")
 
@@ -1003,7 +1116,7 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         if line.startswith("OK PONG "):
             if "Experiment_Flutter" in line:
                 self.mode = "exp"
-                self.tabs.setCurrentIndex(2)
+                self.tabs.setCurrentIndex(3)
             elif "Ground_Receiver" in line:
                 self.mode = "lora"
             else:
@@ -1064,6 +1177,14 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
 
         st_chip = "ok" if st in (1, 6) else ("warn" if st in (2, 7) else ("bad" if st == 8 else "hot"))
         set_chip(self.c_state, f"STAV: {STATE_NAMES.get(st, st)}", st_chip)
+        tvc = d.get("tvc", [0.0, 0.0, 0, 0])
+        tvc_x, tvc_y, tvc_act, tvc_en = float(tvc[0]), float(tvc[1]), bool(tvc[2]), bool(tvc[3])
+        if tvc_act:
+            set_chip(self.c_tvc, f"TVC AKTIVNÍ {tvc_x:+.1f}°/{tvc_y:+.1f}°", "hot")
+        elif tvc_en:
+            set_chip(self.c_tvc, f"TVC PŘIPRAVENO", "ok")
+        else:
+            set_chip(self.c_tvc, "TVC: VYP", "")
         set_chip(self.c_imu, "IMU/BARO/MAG", "ok" if (fl & (FL_IMU | FL_BARO)) == (FL_IMU | FL_BARO) else "bad")
 
         gps = d.get("gps", [0, 0, 0, 0, 0, 99])
@@ -1095,7 +1216,8 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         q = d.get("q", [1, 0, 0, 0])
         ag = float(d.get("ag", 1.0))
 
-        self.rocket_view.set_state(q, valid=bool(fl & FL_IMU), deployed=dep)
+        self.rocket_view.set_state(q, valid=bool(fl & FL_IMU), deployed=dep,
+                                   tvc=(tvc_x, tvc_y), tvc_active=tvc_act)
         att = attitude_summary(*q)
         self.tilt_bubble.set_tilt(att["tilt"], att["tilt_az"])
         self.pad_map.push(px, py)
@@ -1106,7 +1228,8 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         self.k_ag.setText(f"{ag:.2f} g")
         self.k_gps.setText(f"{lat:.6f}°, {lon:.6f}°  |  MSL {msl:.1f} m  |  HDOP {hdop:.1f}  |  E {px:+.1f} N {py:+.1f} m")
         self.k_baro.setText(f"{d.get('bp', 0.0):.1f} Pa  |  {d.get('temp', 0.0):.1f} °C  |  INS {d.get('hz', 0):.0f} Hz")
-        self.k_lora.setText(f"TX {lora[1]} paketů  |  {STATE_CZ.get(st, '')}  |  Servo {srv[0]} µs")
+        tvc_txt = f"TVC {tvc_x:+.1f}°/{tvc_y:+.1f}°" if tvc_en else f"Servo {srv[0]} µs"
+        self.k_lora.setText(f"TX {lora[1]} paketů  |  {STATE_CZ.get(st, '')}  |  {tvc_txt}")
 
         # Live charts
         t = d.get("t", 0) * 1e-3
@@ -1140,17 +1263,28 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         ag = float(d.get("ag", 1.0))
         gps = d.get("gps", [0, 0, 0, 99])
         lat, lon, sats, hdop = gps[0] * 1e-7, gps[1] * 1e-7, gps[2], gps[3]
+        tvc = d.get("tvc", [0.0, 0.0])
+        tvc_x, tvc_y = float(tvc[0]), float(tvc[1])
+        tvc_en = bool(fl & FL_TVC_EN)
+        tvc_act = bool(fl & FL_TVC_ACT)
         exp = d.get("exp", [0, 0, 0.0])
         dep = bool(fl & FL_CHUTE)
 
         set_chip(self.c_state, f"LORA: {STATE_NAMES.get(st, st)}", "hot" if st in (3, 4) else "ok")
+        if tvc_act:
+            set_chip(self.c_tvc, f"TVC {tvc_x:+.1f}°/{tvc_y:+.1f}°", "hot")
+        elif tvc_en:
+            set_chip(self.c_tvc, "TVC PŘIPRAVENO", "ok")
+        else:
+            set_chip(self.c_tvc, "TVC: VYP", "")
         set_chip(self.c_lora, f"RSSI {d.get('rssi', 0)} dBm · SNR {d.get('snr', 0):.1f}", "ok")
         set_chip(self.c_gps, f"GPS: {sats} sat", "ok" if sats >= 4 else "warn")
         set_chip(self.c_chute, "PADÁK: VYPUŠTĚN" if dep else "PADÁK: ZAJIŠTĚN", "hot" if dep else "ok")
         set_chip(self.c_exp, f"FLUTTER: {exp[1]} µV @ {exp[2]:.1f} Hz" if exp[0] else "EXP: —",
                  "warn" if exp[1] > 150 else ("ok" if exp[0] else ""))
 
-        self.rocket_view.set_state(q, valid=True, deployed=dep)
+        self.rocket_view.set_state(q, valid=True, deployed=dep,
+                                   tvc=(tvc_x, tvc_y), tvc_active=tvc_act)
         att = attitude_summary(*q)
         self.tilt_bubble.set_tilt(att["tilt"], att["tilt_az"])
         self.pad_map.push(px, py)
@@ -1174,7 +1308,7 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
             self._lora_csv_writer.writerow([
                 d.get("seq", 0), d.get("t", 0), st, fl, px, py, pz, d.get("maxh", 0),
                 vx, vy, vz, ag, d.get("bp", 0), d.get("temp", 0),
-                f"{lat:.7f}", f"{lon:.7f}", sats, hdop, exp[1], exp[2], d.get("rssi", 0), d.get("snr", 0),
+                f"{lat:.7f}", f"{lon:.7f}", sats, hdop, tvc_x, tvc_y, exp[1], exp[2], d.get("rssi", 0), d.get("snr", 0),
             ])
             self._lora_csv_file.flush()
 
@@ -1392,7 +1526,11 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         self.lc_alt.set_series(ts, [[r["pz"] for r in rows]])
         self.lc_vel.set_series(ts, [[r["vz"] for r in rows], [r["vx"] for r in rows], [r["vy"] for r in rows]])
         self.lc_acc.set_series(ts, [[r["az"] for r in rows], [r["ax"] for r in rows], [r["ay"] for r in rows]])
-        self.lc_exp.set_series(ts, [[r["exp_rms_uv"] for r in rows]])
+        self.lc_exp.set_series(ts, [
+            [r.get("tvc_x_deg", 0.0) for r in rows],
+            [r.get("tvc_y_deg", 0.0) for r in rows],
+            [r.get("exp_rms_uv", 0.0) / 100.0 for r in rows],
+        ])
         max_h = max(r["pz"] for r in rows)
         self.log_info_lbl.setText(
             f"Staženo {len(rows)} záznamů | Délka {ts[-1]:.1f} s | Max výška {max_h:.2f} m"
@@ -1418,6 +1556,8 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
                     "vx": float(r["vx"]), "vy": float(r["vy"]), "vz": float(r["vz"]),
                     "ax": float(r["ax"]), "ay": float(r["ay"]), "az": float(r["az"]),
                     "exp_rms_uv": float(r.get("exp_rms_uv", 0)),
+                    "tvc_x_deg": float(r.get("tvc_x_deg", 0)),
+                    "tvc_y_deg": float(r.get("tvc_y_deg", 0)),
                 })
         self._log_rows = rows
         self._plot_flight_rows(rows)

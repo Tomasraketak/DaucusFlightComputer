@@ -41,7 +41,9 @@ Vygenerováno přímo z netlistů [`Daucus-12-01.enet`](Daucus-12-01.enet) a [`e
 | `0x0C` | AK09918C magnetometr | Voltino TriSensePro (`U28`) |
 | `0x42` | Flutter Experiment Board (volitelné) | Připojeno přes uSup `I2C` konektor |
 
-> **Poznámka k `SR1_5V1`:** Konektor má 4 třípinové kanály (`GND`, `1S+`, `SIG`). Kanály 1 (`GPIO9`) a 2 (`GPIO7`) jsou čistě vyhrazené pro serva. Kanály 3 (`GPIO28`) a 4 (`GPIO27`) jsou sdílené s RGB LED a bzučákem — pro padákové servo používejte kanál 1 (`GPIO9`) nebo kanál 2 (`GPIO7`).
+> **Poznámka k `SR1_5V1` (klasická raketa vs. TVC raketa):** Konektor má 4 třípinové kanály (`GND`, `1S+`, `SIG`):
+> - **Klasická raketa (`tvc.enable = 0`):** Kanál 1 (`GPIO9`) = padákové servo, kanál 2 (`GPIO7`) = pomocné servo, RGB (`GPIO28`) i bzučák (`GPIO27`) jsou plně aktivní.
+> - **TVC raketa (`tvc.enable = 1`):** Kanál 1 (`GPIO9`) = **TVC X**, kanál 2 (`GPIO7`) = **TVC Y**. Padákové servo se automaticky přesouvá na `srv.pin` — výchozí **kanál 3 (`GPIO28`)** (vypne SK6812 RGB, bzučák zůstává funkční), případně **kanál 4 (`GPIO27`)** (vypne bzučák, RGB zůstává funkční), nebo `srv.pin = 0` bez padákového serva (např. výmet motoru — pak fungují RGB i bzučák).
 
 ---
 

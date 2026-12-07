@@ -115,7 +115,7 @@ void loop()
                 "L {\"seq\":%u,\"t\":%lu,\"st\":%u,\"fl\":%u,"
                 "\"p\":[%.1f,%.1f,%.2f],\"maxh\":%.2f,\"v\":[%.2f,%.2f,%.2f],"
                 "\"q\":[%.4f,%.4f,%.4f,%.4f],\"ag\":%.2f,\"bp\":%lu,\"temp\":%.1f,"
-                "\"gps\":[%ld,%ld,%u,%.1f],"
+                "\"gps\":[%ld,%ld,%u,%.1f],\"tvc\":[%.1f,%.1f],"
                 "\"exp\":[%u,%u,%.1f],\"rssi\":%d,\"snr\":%.1f,\"rx\":[%lu,%lu]}\n",
                 (unsigned)p.seq, (unsigned long)p.t_ms, (unsigned)p.state, (unsigned)p.flags,
                 (double)(p.px_dm * 0.1f), (double)(p.py_dm * 0.1f), (double)(p.alt_cm * 0.01f),
@@ -124,6 +124,7 @@ void loop()
                 (double)qw, (double)qx, (double)qy, (double)qz,
                 (double)(p.accel_mg * 0.001f), (unsigned long)p.pressure_pa, (double)(p.temp_c_x10 * 0.1f),
                 (long)p.lat_1e7, (long)p.lon_1e7, (unsigned)p.gps_sats, (double)(p.gps_hdop_x10 * 0.1f),
+                (double)(p.tvc_x_ddeg * 0.1f), (double)(p.tvc_y_ddeg * 0.1f),
                 (unsigned)p.exp_flags, (unsigned)p.exp_rms_uv, (double)(p.exp_freq_x10 * 0.1f),
                 rssi, (double)snr, (unsigned long)s_rx_ok, (unsigned long)s_rx_bad);
         } else {

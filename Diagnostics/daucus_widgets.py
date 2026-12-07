@@ -242,13 +242,18 @@ class RocketView(QtWidgets.QWidget):
         self._q = pad_quaternion(0.0, 0.0, 0.0)
         self._valid = False
         self._deployed = False
+        self._tvc = (0.0, 0.0)
+        self._tvc_active = False
         self._cam_az = math.radians(150.0)
         self._cam_el = math.radians(18.0)
 
-    def set_state(self, q, valid: bool = True, deployed: bool = False):
+    def set_state(self, q, valid: bool = True, deployed: bool = False,
+                  tvc: tuple[float, float] = (0.0, 0.0), tvc_active: bool = False):
         self._q = tuple(q)
         self._valid = valid
         self._deployed = deployed
+        self._tvc = (float(tvc[0]), float(tvc[1]))
+        self._tvc_active = bool(tvc_active)
         self.update()
 
     def _project(self, p, cx, cy, scale):
@@ -326,6 +331,21 @@ class RocketView(QtWidgets.QWidget):
             p.setPen(QtGui.QPen(col, 1.8 if fi == 0 else 1.2))
             p.drawPolygon(QtGui.QPolygonF([f0, f1, f2, f3]))
 
+        # TVC gimballed nozzle & thrust vector visual
+        tx, ty = self._tvc
+        if self._tvc_active or abs(tx) > 0.1 or abs(ty) > 0.1:
+            # Visual exaggeration x2.5 so 5-deg gimbal tilt is immediately legible
+            dx = math.sin(math.radians(tx * 2.5))
+            dy = math.sin(math.radians(ty * 2.5))
+            noz_top = b2p(0.0, 0.0, -0.85)
+            noz_end = b2p(dx * 0.32, dy * 0.32, -1.12)
+            p.setPen(QtGui.QPen(QtGui.QColor("#f5a51c"), 3.0))
+            p.drawLine(noz_top, noz_end)
+            if self._tvc_active:
+                plume_end = b2p(dx * 0.72, dy * 0.72, -1.48)
+                p.setPen(QtGui.QPen(QtGui.QColor("#ff6b35"), 2.4))
+                p.drawLine(noz_end, plume_end)
+
         # Parachute canopy visual when deployed
         if self._deployed:
             p.setPen(QtGui.QPen(QtGui.QColor("#4dd2ff"), 1.6))
@@ -342,6 +362,9 @@ class RocketView(QtWidgets.QWidget):
         att = attitude_summary(*self._q)
         p.setPen(QtGui.QColor("#b2b6ca"))
         p.drawText(10, 20, f"Náklon {att['tilt']:.1f}°  Roll {att['roll']:.0f}°")
+        if self._tvc_active or abs(tx) > 0.1 or abs(ty) > 0.1:
+            p.setPen(QtGui.QColor("#f5a51c"))
+            p.drawText(10, 38, f"TVC X {tx:+.1f}°  Y {ty:+.1f}°")
         if self._deployed:
             p.setPen(QtGui.QColor("#4dd2ff"))
             p.drawText(10, h - 10, "PADÁK VYPUŠTĚN")

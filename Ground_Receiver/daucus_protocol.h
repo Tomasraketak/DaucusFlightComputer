@@ -22,8 +22,8 @@
 #define DAUCUS_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #endif
 
-// Firmware version: major * 100 + minor (100 = v1.00)
-#define DAUCUS_FW_VERSION       100
+// Firmware version: major * 100 + minor (110 = v1.10 with TVC support)
+#define DAUCUS_FW_VERSION       110
 
 // Default LoRa radio configuration (Ra-02 / SX1278 433 MHz)
 #define DAUCUS_LORA_FREQ_HZ     433000000UL
@@ -83,20 +83,22 @@ typedef enum {
 #define DAUCUS_FL_TRH_IN        (1u << 11)
 #define DAUCUS_FL_PAD_REF       (1u << 12)
 #define DAUCUS_FL_APOGEE_TO     (1u << 13)  // apogee triggered by backup timer
+#define DAUCUS_FL_TVC_EN        (1u << 14)  // TVC mode enabled in parameters
+#define DAUCUS_FL_TVC_ACT       (1u << 15)  // TVC actively steering nozzle
 
 // ---------------------------------------------------------------------
-//  1. LoRa Telemetry Downlink Packet (58 bytes packed)
+//  1. LoRa Telemetry Downlink Packet (64 bytes packed)
 //
 //  Transmitted continuously (5 Hz in flight, 2 Hz on ground / recovery).
 //  Quaternion packed as smallest-3 (qx, qy, qz * 32767 with w >= 0).
 // ---------------------------------------------------------------------
 #define DAUCUS_TLM_MAGIC0       0xDCu
-#define DAUCUS_TLM_MAGIC1       0xA1u
+#define DAUCUS_TLM_MAGIC1       0xA2u
 
 #pragma pack(push, 1)
 typedef struct {
     uint8_t  magic0;          // 0xDC
-    uint8_t  magic1;          // 0xA1
+    uint8_t  magic1;          // 0xA2
     uint16_t seq;             // packet counter
     uint32_t t_ms;            // uptime ms (or flight ms when in flight)
     uint8_t  state;           // daucus_state_t
@@ -121,10 +123,12 @@ typedef struct {
     uint16_t exp_freq_x10;    // dominant flutter freq on peak ch (0.1 Hz)
     uint8_t  exp_flags;       // DAUCUS_EXP_FL_*
     uint8_t  gps_hdop_x10;    // HDOP * 10
+    int16_t  tvc_x_ddeg;      // TVC X command (0.1 deg)
+    int16_t  tvc_y_ddeg;      // TVC Y command (0.1 deg)
     uint16_t crc16;           // CRC-16 over bytes [0 .. sizeof-3]
 } daucus_tlm_t;
 #pragma pack(pop)
-DAUCUS_STATIC_ASSERT(sizeof(daucus_tlm_t) == 60, "daucus_tlm_t size mismatch");
+DAUCUS_STATIC_ASSERT(sizeof(daucus_tlm_t) == 64, "daucus_tlm_t size mismatch");
 
 static inline void daucus_tlm_seal(daucus_tlm_t *p)
 {
@@ -140,15 +144,15 @@ static inline int daucus_tlm_valid(const daucus_tlm_t *p)
 }
 
 // ---------------------------------------------------------------------
-//  2. XIAO RP2350 LittleFS Flight Log Record (72 bytes packed)
+//  2. XIAO RP2350 LittleFS Flight Log Record (76 bytes packed)
 //
-//  Logged at 50 Hz during flight (3.6 kB/s -> >4.5 min in 1 MB LittleFS).
+//  Logged at 50 Hz during flight (3.8 kB/s -> >4.2 min in 1 MB LittleFS).
 // ---------------------------------------------------------------------
-#define DAUCUS_LOG_MAGIC        0xD1u
+#define DAUCUS_LOG_MAGIC        0xD2u
 
 #pragma pack(push, 1)
 typedef struct {
-    uint8_t  magic;           // 0xD1
+    uint8_t  magic;           // 0xD2
     uint8_t  state;           // daucus_state_t
     uint16_t flags;           // DAUCUS_FL_*
     uint32_t t_ms;            // board millis()
@@ -164,10 +168,12 @@ typedef struct {
     uint16_t exp_freq_x10;    // flutter freq (0.1 Hz)
     uint8_t  gps_sats;        // GPS sats
     uint8_t  servo_deployed;  // 0 = locked, 1 = deployed
-    uint16_t crc16;           // CRC-16 over bytes [0..69]
+    int16_t  tvc_x_ddeg;      // TVC X command (0.1 deg)
+    int16_t  tvc_y_ddeg;      // TVC Y command (0.1 deg)
+    uint16_t crc16;           // CRC-16 over bytes [0..73]
 } daucus_log_rec_t;
 #pragma pack(pop)
-DAUCUS_STATIC_ASSERT(sizeof(daucus_log_rec_t) == 72, "daucus_log_rec_t must be 72 bytes");
+DAUCUS_STATIC_ASSERT(sizeof(daucus_log_rec_t) == 76, "daucus_log_rec_t must be 76 bytes");
 
 static inline void daucus_log_seal(daucus_log_rec_t *r)
 {

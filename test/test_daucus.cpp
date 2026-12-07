@@ -6,6 +6,7 @@
 #include "../common/daucus_kf.h"
 #include "../common/daucus_protocol.h"
 #include "../common/daucus_params.h"
+#include "../common/daucus_tvc.h"
 
 static int s_fails = 0;
 
@@ -159,12 +160,63 @@ static void test_protocol_and_params(void)
     CHECK(daucus_params_valid(&p) == 1, "Param table stays valid after set");
 }
 
+static void test_tvc_controller(void)
+{
+    daucus_tvc_t t;
+    daucus_tvc_reset(&t);
+
+    daucus_tvc_cfg_t cfg = {};
+    cfg.kp         = 0.8f;
+    cfg.ki         = 0.4f;
+    cfg.kd         = 0.15f;
+    cfg.max_deg    = 7.0f;
+    cfg.i_max_deg  = 3.0f;
+    cfg.min_g      = 1.5f;
+    cfg.mount_mode = 0; // -Y nose
+
+    // Rocket standing upright: body -Y -> pad +Z, body +X -> pad +X, body +Z -> pad +Y
+    const float R_up[3][3] = {
+        { 1.0f,  0.0f, 0.0f },
+        { 0.0f,  0.0f, 1.0f },
+        { 0.0f, -1.0f, 0.0f }
+    };
+    const float w0[3] = { 0.0f, 0.0f, 0.0f };
+    daucus_tvc_step(&t, &cfg, R_up, w0, 4.0f, 1, 0.005f, 100);
+    CHECK(t.active == 1, "TVC active during high-G ascent");
+    CHECK(std::fabs(t.err_x_deg) < 0.01f && std::fabs(t.err_y_deg) < 0.01f, "Zero error when upright");
+    CHECK(std::fabs(t.cmd_x_deg) < 0.01f && std::fabs(t.cmd_y_deg) < 0.01f, "Zero gimbal cmd when upright");
+
+    // Tilt nose by +10 deg about body +X axis -> error about X should be -10 deg
+    const float th = 10.0f * DAUCUS_DEG_TO_RAD;
+    const float c = std::cos(th), s = std::sin(th);
+    // R = R_up * Rx(+th)
+    const float R_tilt[3][3] = {
+        { 1.0f,  0.0f,  0.0f },
+        { 0.0f,   s,     c   },
+        { 0.0f,  -c,     s   }
+    };
+    daucus_tvc_step(&t, &cfg, R_tilt, w0, 4.0f, 1, 0.005f, 105);
+    CHECK(std::fabs(t.err_x_deg + 10.0f) < 0.1f, "10 deg tilt produces -10 deg body X error");
+    CHECK(t.cmd_x_deg <= -6.99f && t.cmd_x_deg >= -7.01f, "Output saturates cleanly at -max_deg");
+
+    // Burnout debounce: accel drops below min_g for >= 200 ms -> centers gimbal
+    daucus_tvc_step(&t, &cfg, R_tilt, w0, 0.4f, 1, 0.005f, 200);
+    CHECK(t.active == 1, "TVC stays active during brief low-g transient");
+    daucus_tvc_step(&t, &cfg, R_tilt, w0, 0.4f, 1, 0.005f, 450);
+    CHECK(t.active == 0 && t.cmd_x_deg == 0.0f && t.cmd_y_deg == 0.0f, "TVC centers cleanly after burnout");
+
+    // Servo conversion with sign
+    CHECK(daucus_tvc_deg_to_us(4.0f, 1500.0f, 25.0f,  1.0f) == 1600, "TVC deg->us +sign");
+    CHECK(daucus_tvc_deg_to_us(4.0f, 1500.0f, 25.0f, -1.0f) == 1400, "TVC deg->us -sign");
+}
+
 int main(void)
 {
     test_kf_predict_and_correct();
     test_apogee_detector_nominal_flight();
     test_apogee_burnout_lockout_and_timeout();
     test_protocol_and_params();
+    test_tvc_controller();
 
     if (s_fails == 0) {
         std::printf("ALL DAUCUS HOST TESTS PASSED\n");

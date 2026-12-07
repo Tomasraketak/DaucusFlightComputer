@@ -21,8 +21,12 @@ Jednoduchá a spolehlivá avionika pro malou raketu postavená na **Seeed Studio
   - Může a nemusí být připojená — Daucus ji automaticky detekuje po I2C (konektor `I2C` uSup). Při odpojení letí Daucus zcela normálně bez chyby.
   - Měří 3 (až 6) tenzometrických kanálů diferenciálně proti střední referenci `AN0` (`AVDD/2`) přes **2× ADS1220** (24 bit, Turbo 2000 SPS, PGA až 128×).
   - Vysokorychlostní záznam ukládá do vlastní **8 MB W25Q64** SPI flash, v reálném čase počítá AC RMS, špičku a dominantní frekvenci flutteru a posílá je Daucusu pro LoRa i diagnostiku.
+- **Režim TVC rakety (`tvc.enable = 1`, 200 Hz PID):**
+  - 2osý PID regulátor náklonu bez gimbal locku ([`common/daucus_tvc.h`](common/daucus_tvc.h)) využívající matici orientace z TriSenseINS a úhlovou rychlost z gyra (derivace na měření + anti-windup + blokace po vyhoření motoru s vycentrováním trysky).
+  - Na konektoru `SR1_5V1` ovládá **GPIO9 = TVC X**, **GPIO7 = TVC Y** a padákové servo se automaticky přesouvá na `srv.pin` (`GPIO28` kanál 3 s vypnutím RGB, `GPIO27` kanál 4 s vypnutím bzučáku, nebo `0` bez padákového serva).
+  - V diagnostickém programu je integrovaný **PC fyzikální TVC simulátor a automatický optimalizátor PID** (`Diagnostics/tvc_sim.py` — záložka **TVC & PID Simulátor**): po zadání hmotnosti (mokrá/suchá), MMOI, COM, CP, polohy trysky, motoru (předvolby nebo import `.eng` z OpenRocket/ThrustCurve) a dynamiky serva spočítá ideální robustní `Kp, Ki, Kd` pro ±25 % tahu, vykreslí grafy odezvy a jedním kliknutím je nahraje do flash Daucusu.
 - **Diagnostický a telemetrický software (`Diagnostics/daucus_diag.py`):**
-  - Stejný styl jako u projektu Daidalos (PyQt6, tmavé téma VoltinoLabs): 3D model rakety s indikací padáku, náklonový terč, 2D mapa rampy, živé grafy, bezpečný TEST režim pro serva, záložka pro experiment (flutter), průvodce kalibrací IMU/rampy, stahování letů z flash, editor parametrů i `--demo` režim bez hardwaru.
+  - Stejný styl jako u projektu Daidalos (PyQt6, tmavé téma VoltinoLabs): 3D model rakety s živou TVC tryskou a indikací padáku, náklonový terč, 2D mapa rampy, živé grafy, bezpečný TEST režim pro serva a kruhový test TVC, záložka **TVC & PID Simulátor**, záložka pro experiment (flutter), průvodce kalibrací IMU/rampy, stahování letů z flash, editor parametrů i `--demo` režim bez hardwaru.
 
 ---
 
@@ -33,14 +37,16 @@ DaucusFlightComputer/
 ├── hardware/
 │   ├── Daucus-12-01.enet        # Netlist letového počítače Daucus
 │   ├── experiment-12-01.enet    # Netlist experimentální desky (flutter)
-│   └── PINOUT.md                # Kompletní tabulka zapojení obou desek
-├── common/                      # Sdílené hlavičky (Kalman, protokol, parametry)
+│   └── PINOUT.md                # Kompletní tabulka zapojení obou desek (vč. TVC)
+├── common/                      # Sdílené hlavičky (Kalman, TVC PID, protokol, parametry)
 ├── Daucus_FC/                   # Firmware hlavního letového počítače (XIAO RP2350)
 ├── Experiment_Flutter/          # Firmware experimentální desky (XIAO RP2350, I2C 0x42)
 ├── Ground_Receiver/             # LoRa 433 MHz pozemní přijímač (Pico 2 / XIAO RP2350)
-├── Diagnostics/                 # PyQt6 diagnostický a pozemní software
+├── Diagnostics/                 # PyQt6 diagnostický software + TVC simulátor
 │   ├── daucus_diag.py
 │   ├── daucus_widgets.py
+│   ├── diag_tvc.py
+│   ├── tvc_sim.py
 │   ├── calib_fit.py
 │   └── requirements.txt
 ├── tools/

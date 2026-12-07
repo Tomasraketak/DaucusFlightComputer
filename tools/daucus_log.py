@@ -18,9 +18,13 @@ import math
 import struct
 import sys
 
-LOG_REC_FMT = "<BBHI9f4h2iI2H2BH"
+LOG_REC_FMT_V1 = "<BBHI9f4h2iI2H2BH"
+LOG_REC_SIZE_V1 = struct.calcsize(LOG_REC_FMT_V1)
+assert LOG_REC_SIZE_V1 == 72
+
+LOG_REC_FMT = "<BBHI9f4h2iI2H2B2hH"
 LOG_REC_SIZE = struct.calcsize(LOG_REC_FMT)
-assert LOG_REC_SIZE == 72
+assert LOG_REC_SIZE == 76
 
 EXP_REC_FMT = "<BBHI4i"
 EXP_REC_SIZE = struct.calcsize(EXP_REC_FMT)
@@ -45,11 +49,18 @@ def crc16_ccitt(data: bytes) -> int:
 
 
 def decode_flight_record(raw: bytes) -> dict | None:
-    if len(raw) != LOG_REC_SIZE or raw[0] != 0xD1:
+    if len(raw) == LOG_REC_SIZE and raw[0] == 0xD2:
+        if crc16_ccitt(raw[:-2]) != struct.unpack_from("<H", raw, LOG_REC_SIZE - 2)[0]:
+            return None
+        u = struct.unpack(LOG_REC_FMT, raw)
+        tvc_x, tvc_y = u[24] * 0.1, u[25] * 0.1
+    elif len(raw) == LOG_REC_SIZE_V1 and raw[0] == 0xD1:
+        if crc16_ccitt(raw[:-2]) != struct.unpack_from("<H", raw, LOG_REC_SIZE_V1 - 2)[0]:
+            return None
+        u = struct.unpack(LOG_REC_FMT_V1, raw)
+        tvc_x, tvc_y = 0.0, 0.0
+    else:
         return None
-    if crc16_ccitt(raw[:-2]) != struct.unpack_from("<H", raw, LOG_REC_SIZE - 2)[0]:
-        return None
-    u = struct.unpack(LOG_REC_FMT, raw)
     qx, qy, qz = u[13] / 32767.0, u[14] / 32767.0, u[15] / 32767.0
     qw = math.sqrt(max(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
     return {
@@ -70,13 +81,16 @@ def decode_flight_record(raw: bytes) -> dict | None:
         "exp_freq_hz": u[21] * 0.1,
         "gps_sats": u[22],
         "servo_deployed": u[23],
+        "tvc_x_deg": tvc_x,
+        "tvc_y_deg": tvc_y,
     }
 
 
 def decode_flight_bytes(blob: bytes) -> list[dict]:
+    rec_sz = LOG_REC_SIZE_V1 if (blob and blob[0] == 0xD1) else LOG_REC_SIZE
     rows = []
-    for off in range(0, len(blob) - LOG_REC_SIZE + 1, LOG_REC_SIZE):
-        r = decode_flight_record(blob[off:off + LOG_REC_SIZE])
+    for off in range(0, len(blob) - rec_sz + 1, rec_sz):
+        r = decode_flight_record(blob[off:off + rec_sz])
         if r is not None:
             rows.append(r)
     return rows

@@ -14,7 +14,7 @@
 #include "daucus_protocol.h"
 
 #define DAUCUS_PARAMS_MAGIC     0x44415550UL  // "DAUP"
-#define DAUCUS_PARAMS_LAYOUT    1u
+#define DAUCUS_PARAMS_LAYOUT    2u
 
 typedef enum {
     // Flight & Apogee
@@ -36,6 +36,22 @@ typedef enum {
     DAUCUS_P_SRV_AUX_LOCK_US,
     DAUCUS_P_SRV_AUX_DEP_US,
     DAUCUS_P_SRV_HOLD_S,
+
+    // TVC Rocket Mode (GPIO9 = TVC X, GPIO7 = TVC Y; parachute moves to srv.pin e.g. GPIO28/27 or 0)
+    DAUCUS_P_TVC_ENABLE,
+    DAUCUS_P_TVC_KP,
+    DAUCUS_P_TVC_KI,
+    DAUCUS_P_TVC_KD,
+    DAUCUS_P_TVC_MAX_DEG,
+    DAUCUS_P_TVC_I_MAX_DEG,
+    DAUCUS_P_TVC_MIN_G,
+    DAUCUS_P_TVC_X_TRIM_US,
+    DAUCUS_P_TVC_Y_TRIM_US,
+    DAUCUS_P_TVC_US_PER_DEG,
+    DAUCUS_P_TVC_X_SIGN,
+    DAUCUS_P_TVC_Y_SIGN,
+    DAUCUS_P_TVC_TARGET_X,
+    DAUCUS_P_TVC_TARGET_Y,
 
     // Navigation & GPS
     DAUCUS_P_GPS_LATENCY_MS,
@@ -101,13 +117,29 @@ static const daucus_param_meta_t DAUCUS_PARAM_META[DAUCUS_PARAM_COUNT] = {
     { "flt.landed_hold_s",   5.0f,     1.0f,     30.0f   },
     { "flt.trh_mode",        1.0f,     0.0f,     2.0f    }, // 0=off, 1=liftoff breakwire, 2=RBF arm
 
-    // Parachute Servo (SR1_5V1: GPIO9 = CH1, GPIO7 = CH2)
-    { "srv.pin",             9.0f,     7.0f,     9.0f    },
+    // Parachute Servo (SR1_5V1: GPIO9=CH1, GPIO7=CH2, GPIO28=CH3, GPIO27=CH4, 0=none)
+    { "srv.pin",             9.0f,     0.0f,     28.0f   },
     { "srv.lock_us",         1000.0f,  500.0f,   2500.0f },
     { "srv.deploy_us",       2000.0f,  500.0f,   2500.0f },
     { "srv.aux_lock_us",     1000.0f,  500.0f,   2500.0f },
     { "srv.aux_deploy_us",   2000.0f,  500.0f,   2500.0f },
     { "srv.hold_s",          4.0f,     0.0f,     60.0f   }, // 0 = hold forever
+
+    // TVC Rocket Mode
+    { "tvc.enable",          0.0f,     0.0f,     1.0f    }, // 0=classic rocket, 1=TVC rocket
+    { "tvc.kp",              0.60f,    0.0f,     10.0f   },
+    { "tvc.ki",              0.15f,    0.0f,     10.0f   },
+    { "tvc.kd",              0.12f,    0.0f,     5.0f    },
+    { "tvc.max_deg",         7.0f,     1.0f,     20.0f   },
+    { "tvc.i_max_deg",       3.0f,     0.0f,     15.0f   },
+    { "tvc.min_g",           1.5f,     0.5f,     5.0f    },
+    { "tvc.x_trim_us",       1500.0f,  800.0f,   2200.0f },
+    { "tvc.y_trim_us",       1500.0f,  800.0f,   2200.0f },
+    { "tvc.us_per_deg",      25.0f,    2.0f,     120.0f  },
+    { "tvc.x_sign",          1.0f,    -1.0f,     1.0f    },
+    { "tvc.y_sign",          1.0f,    -1.0f,     1.0f    },
+    { "tvc.target_x_deg",    0.0f,    -25.0f,    25.0f   },
+    { "tvc.target_y_deg",    0.0f,    -25.0f,    25.0f   },
 
     // Navigation & GPS
     { "nav.gps_latency_ms",  60.0f,    0.0f,     500.0f  },
