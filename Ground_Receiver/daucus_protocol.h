@@ -22,8 +22,8 @@
 #define DAUCUS_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #endif
 
-// Firmware version: major * 100 + minor (110 = v1.10 with TVC support)
-#define DAUCUS_FW_VERSION       110
+// Firmware version: major * 100 + minor (120 = v1.20)
+#define DAUCUS_FW_VERSION       120
 
 // Default LoRa radio configuration (Ra-02 / SX1278 433 MHz)
 #define DAUCUS_LORA_FREQ_HZ     433000000UL
@@ -146,7 +146,7 @@ static inline int daucus_tlm_valid(const daucus_tlm_t *p)
 // ---------------------------------------------------------------------
 //  2. XIAO RP2350 LittleFS Flight Log Record (76 bytes packed)
 //
-//  Logged at 50 Hz during flight (3.8 kB/s -> >4.2 min in 1 MB LittleFS).
+//  Logged at 50 Hz during flight from 4 s before liftoff (3.8 kB/s -> >4.2 min in 1 MB LittleFS).
 // ---------------------------------------------------------------------
 #define DAUCUS_LOG_MAGIC        0xD2u
 

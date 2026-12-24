@@ -2,12 +2,12 @@
 //  Daucus — Fin Flutter Experiment Board Firmware
 //
 //  Target:   Seeed Studio XIAO RP2350 (arduino-pico core)
-//  Hardware: hardware/experiment-12-01.enet
+//  Hardware: hardware/experiment-12-24.enet
 //
 //  Sensors & Storage (all on SPI0, owned exclusively by Core 0):
 //    - U1 ADS1220 #1 (24-bit ADC): CS=GPIO27 (D1), DRDY=GPIO5  (D3)
 //        CH0: AIN1-AIN0 (D1 header), CH1: AIN2-AIN0 (D2), CH2: AIN3-AIN0 (D3)
-//        AIN0 = AN0 (1.65V mid-rail via 91k/91k R3/R4 or D4 reference gauge)
+//        AIN0 = AN0 (1.65V mid-rail via 330R/330R R3/R4 or D4 reference gauge)
 //    - U2 ADS1220 #2 (24-bit ADC): CS=GPIO28 (D2), DRDY=GPIO0  (D6)
 //        CH3: AIN1-AIN0 (AN4), optional CH4/CH5 (AN5/AN6)
 //    - U4 W25Q64FVSSIQ (8 MB SPI NOR flash): CS=GPIO26 (D0)
@@ -33,12 +33,13 @@
 #include <string.h>
 
 #include "daucus_protocol.h"
+#include "daucus_usb_tx.h"
 
 // Forward declarations for Arduino IDE auto-prototyping safety
 struct ChanStats;
 
 // =====================================================================
-//  1. HARDWARE PINOUT (from hardware/experiment-12-01.enet)
+//  1. HARDWARE PINOUT (from hardware/experiment-12-24.enet)
 // =====================================================================
 static const uint8_t EXP_PIN_SPI_SCK   = 2;    // D8
 static const uint8_t EXP_PIN_SPI_MOSI  = 3;    // D10
@@ -221,7 +222,7 @@ static void w25_read(uint32_t addr, uint8_t *buf, uint32_t n)
     SPI.beginTransaction(s_flash_spi);
     digitalWrite(EXP_PIN_FLASH_CS, LOW);
     w25_cmd_addr(0x03, addr);
-    for (uint32_t i = 0; i < n; i++) buf[i] = SPI.transfer(0x00);
+    SPI.transfer(nullptr, buf, n);
     digitalWrite(EXP_PIN_FLASH_CS, HIGH);
     SPI.endTransaction();
 }
@@ -233,7 +234,7 @@ static void w25_page_prog(uint32_t addr, const uint8_t *buf, uint32_t n)
     SPI.beginTransaction(s_flash_spi);
     digitalWrite(EXP_PIN_FLASH_CS, LOW);
     w25_cmd_addr(0x02, addr);
-    for (uint32_t i = 0; i < n; i++) SPI.transfer(buf[i]);
+    SPI.transfer(buf, nullptr, n);
     digitalWrite(EXP_PIN_FLASH_CS, HIGH);
     SPI.endTransaction();
 }
@@ -306,6 +307,7 @@ struct ChanStats {
     float    sum_sq;
     uint32_t n_win;
     uint32_t win_start_us;
+    uint32_t last_us;
     uint16_t zcross;
     int8_t   prev_sign;
     int32_t  last_uv;
@@ -328,9 +330,19 @@ static uint32_t  s_samples_log = 0;
 static bool      s_recording   = false;
 static bool      s_erasing     = false;
 
-// Page write buffer (10 * 24 B = 240 B < 256 B page)
-static uint8_t   s_page_buf[W25_PAGE_SIZE];
-static uint16_t  s_page_len    = 0;
+// Records wait in RAM until the flash is ready, so a page program (~1 ms) or a
+// sector erase (45..400 ms) never interrupts sampling. While Daucus is ARMED on
+// the pad only the newest PRE records are kept: at ~600 sweeps/s the 8 MB flash
+// would otherwise be full after ~9 minutes of waiting for the launch.
+static const uint16_t RECS_PER_PAGE = W25_PAGE_SIZE / sizeof(daucus_exp_rec_t);  // 10
+static const uint16_t RING_RECS     = 8192;    // 196 kB of RAM, ~13 s at 600 sweeps/s
+static const uint16_t RING_PRE      = 2048;    // ~3.4 s from before liftoff
+static daucus_exp_rec_t s_ring[RING_RECS];
+static uint16_t  s_ring_tail   = 0;
+static uint16_t  s_ring_n      = 0;
+static uint32_t  s_blank_off   = 0;            // blank-check progress in the next sector
+static uint32_t  s_last_sync_ms = 0;
+static DaucusUsbTx s_usb;                      // all USB output goes through this ring
 
 // USB dump state
 static bool      s_dump_active = false;
@@ -340,9 +352,13 @@ static uint32_t  s_dump_end    = 0;
 // Cross-core shared state (Core 0 <-> Core 1 I2C Slave)
 static critical_section_t  s_cs;
 static daucus_exp_status_t s_i2c_status;
-static volatile bool       s_cmd_pending = false;
-static daucus_exp_cmd_t    s_cmd_rx;
-static uint8_t             s_last_cmd_seq = 0;
+static const uint8_t       CMD_Q_LEN = 8;
+static daucus_exp_cmd_t    s_cmd_q[CMD_Q_LEN];      // START right after TARE must not be lost
+static uint8_t             s_cmd_q_tail = 0;
+static volatile uint8_t    s_cmd_q_n    = 0;
+static volatile uint8_t    s_sync_state = DAUCUS_ST_IDLE;
+static volatile bool       s_sync_new   = false;
+static uint8_t             s_last_cmd_seq = 0;      // used in the I2C ISR only
 static volatile bool       s_core0_ready  = false;
 
 static void stats_reset_peaks(void)
@@ -365,7 +381,9 @@ static void stats_feed(int idx, int32_t raw_uv, uint32_t now_us)
     c.last_uv = val;
 
     // Slow DC tracker (tau ~ 0.3 s) to isolate AC flutter oscillation
-    c.dc_uv += 0.015f * ((float)val - c.dc_uv);
+    const float dt_s = fminf((float)(uint32_t)(now_us - c.last_us) * 1e-6f, 0.1f);
+    c.last_us = now_us;
+    c.dc_uv += (dt_s / (0.3f + dt_s)) * ((float)val - c.dc_uv);
     const float ac = (float)val - c.dc_uv;
     const float abs_ac = fabsf(ac);
 
@@ -399,65 +417,101 @@ static void stats_feed(int idx, int32_t raw_uv, uint32_t now_us)
 static void do_tare(void)
 {
     int64_t acc[4] = { 0, 0, 0, 0 };
+    int     cnt[4] = { 0, 0, 0, 0 };
     const int N = 32;
     for (int k = 0; k < N; k++) {
         for (int ch = 0; ch < 3; ch++) {
             int32_t uv = 0;
             if ((s_flags & DAUCUS_EXP_FL_ADC1_OK) &&
                 ads_sample_diff_ain_minus_ain0(EXP_PIN_ADC1_CS, EXP_PIN_ADC1_DRDY, (uint8_t)(ch + 1), s_gain_code, &uv))
+            {
                 acc[ch] += uv;
+                cnt[ch]++;
+            }
         }
         if (s_flags & DAUCUS_EXP_FL_ADC2_OK) {
             int32_t uv = 0;
-            if (ads_sample_diff_ain_minus_ain0(EXP_PIN_ADC2_CS, EXP_PIN_ADC2_DRDY, 1, s_gain_code, &uv))
+            if (ads_sample_diff_ain_minus_ain0(EXP_PIN_ADC2_CS, EXP_PIN_ADC2_DRDY, 1, s_gain_code, &uv)) {
                 acc[3] += uv;
+                cnt[3]++;
+            }
         }
     }
     for (int i = 0; i < 4; i++) {
-        s_ch[i].tare_uv = (int32_t)(acc[i] / N);
+        if (cnt[i] > 0) s_ch[i].tare_uv = (int32_t)(acc[i] / cnt[i]);
         s_ch[i].dc_uv   = 0.0f;
     }
     stats_reset_peaks();
     s_flags |= DAUCUS_EXP_FL_TARED;
 }
 
-static void flash_flush_page(void)
+static inline bool on_pad(void)
 {
-    if (!(s_flags & DAUCUS_EXP_FL_FLASH_OK) || s_page_len == 0) return;
-    if (s_write_addr + W25_PAGE_SIZE > W25_SIZE_BYTES) {
-        s_flags |= DAUCUS_EXP_FL_FULL;
-        s_recording = false;
-        s_flags &= (uint8_t)~DAUCUS_EXP_FL_RECORDING;
-        s_page_len = 0;
-        return;
-    }
-    // Pad unused tail of 256 B page with 0xFF
-    while (s_page_len < W25_PAGE_SIZE) s_page_buf[s_page_len++] = 0xFF;
-
-    // Ensure target sector is erased
-    const uint32_t sect = s_write_addr & ~(W25_SECTOR_SIZE - 1u);
-    if (sect >= s_erased_addr) {
-        w25_sector_erase(sect);
-        s_erased_addr = sect + W25_SECTOR_SIZE;
-    }
-    w25_page_prog(s_write_addr, s_page_buf, W25_PAGE_SIZE);
-    s_write_addr += W25_PAGE_SIZE;
-    s_page_len = 0;
+    // Without a heartbeat we cannot learn about the liftoff, so write everything
+    return s_flt_state == DAUCUS_ST_ARMED && (uint32_t)(millis() - s_last_sync_ms) < 2000u;
 }
 
-static void flash_log_record(const daucus_exp_rec_t *r)
+static void ring_push(const daucus_exp_rec_t *r)
 {
-    if (!s_recording || !(s_flags & DAUCUS_EXP_FL_FLASH_OK)) return;
-    if (s_page_len + sizeof(daucus_exp_rec_t) > W25_PAGE_SIZE) {
-        flash_flush_page();
-        if (!s_recording) return;
+    const uint16_t limit = on_pad() ? RING_PRE : RING_RECS;
+    while (s_ring_n >= limit) {               // forget the oldest record
+        s_ring_tail = (uint16_t)((s_ring_tail + 1u) % RING_RECS);
+        s_ring_n--;
     }
-    memcpy(s_page_buf + s_page_len, r, sizeof(daucus_exp_rec_t));
-    s_page_len += sizeof(daucus_exp_rec_t);
-    s_samples_log++;
-    if (s_page_len + sizeof(daucus_exp_rec_t) > W25_PAGE_SIZE) {
-        flash_flush_page();
+    s_ring[(s_ring_tail + s_ring_n) % RING_RECS] = *r;
+    s_ring_n++;
+}
+
+/**
+ * Advance flash writing by at most one short SPI transaction. Returns false
+ * when there is nothing (more) to do. `drain` also writes a partial last page.
+ */
+static bool flash_step(bool drain)
+{
+    if (!(s_flags & DAUCUS_EXP_FL_FLASH_OK) || s_ring_n == 0) return false;
+    if (s_ring_n < RECS_PER_PAGE && !drain) return false;
+    if (s_write_addr + W25_PAGE_SIZE > W25_SIZE_BYTES) {
+        s_flags |= DAUCUS_EXP_FL_FULL;
+        s_flags &= (uint8_t)~DAUCUS_EXP_FL_RECORDING;
+        s_recording = false;
+        s_ring_n    = 0;
+        return false;
     }
+    if (w25_busy()) return true;
+
+    uint8_t page[W25_PAGE_SIZE];
+    const uint32_t sect = s_write_addr & ~(W25_SECTOR_SIZE - 1u);
+    if (sect >= s_erased_addr) {
+        // Unknown sector (after power-up): erase it only if it is not blank
+        w25_read(sect + s_blank_off, page, W25_PAGE_SIZE);
+        for (uint32_t i = 0; i < W25_PAGE_SIZE; i++) {
+            if (page[i] != 0xFF) {
+                w25_sector_erase(sect);
+                s_blank_off   = 0;
+                s_erased_addr = sect + W25_SECTOR_SIZE;
+                return true;
+            }
+        }
+        s_blank_off += W25_PAGE_SIZE;
+        if (s_blank_off >= W25_SECTOR_SIZE) {
+            s_blank_off   = 0;
+            s_erased_addr = sect + W25_SECTOR_SIZE;
+        }
+        return true;
+    }
+
+    memset(page, 0xFF, sizeof(page));         // unused tail stays 0xFF
+    uint16_t k = 0;
+    while (k < RECS_PER_PAGE && s_ring_n > 0) {
+        memcpy(page + k * sizeof(daucus_exp_rec_t), &s_ring[s_ring_tail], sizeof(daucus_exp_rec_t));
+        s_ring_tail = (uint16_t)((s_ring_tail + 1u) % RING_RECS);
+        s_ring_n--;
+        k++;
+    }
+    w25_page_prog(s_write_addr, page, W25_PAGE_SIZE);
+    s_write_addr  += W25_PAGE_SIZE;
+    s_samples_log += k;
+    return true;
 }
 
 static void publish_i2c_status(void)
@@ -490,14 +544,17 @@ static void apply_command(uint8_t cmd, uint8_t arg0, uint8_t arg1)
     switch ((daucus_exp_cmd_id_t)cmd) {
     case DAUCUS_EXP_CMD_START:
         if (!s_erasing && (s_flags & DAUCUS_EXP_FL_FLASH_OK) && !(s_flags & DAUCUS_EXP_FL_FULL)) {
+            if (s_recording) break;            // repeated START must not drop data
+            s_dump_active = false;             // recording has priority over USB download
             stats_reset_peaks();
+            s_ring_n    = 0;
             s_recording = true;
             s_flags |= DAUCUS_EXP_FL_RECORDING;
         }
         break;
     case DAUCUS_EXP_CMD_STOP:
         if (s_recording) {
-            flash_flush_page();
+            while (flash_step(true)) tight_loop_contents();
             s_recording = false;
             s_flags &= (uint8_t)~DAUCUS_EXP_FL_RECORDING;
         }
@@ -522,7 +579,8 @@ static void apply_command(uint8_t cmd, uint8_t arg0, uint8_t arg1)
             s_write_addr  = 0;
             s_erased_addr = W25_SIZE_BYTES;
             s_samples_log = 0;
-            s_page_len    = 0;
+            s_ring_n      = 0;
+            s_blank_off   = 0;
             s_flags &= (uint8_t)~DAUCUS_EXP_FL_FULL;
             s_flags |= DAUCUS_EXP_FL_ERASING;
         }
@@ -545,36 +603,36 @@ static void usb_handle_cmd(char *line)
     if (!cmd) return;
 
     if (!strcmp(cmd, "PING")) {
-        Serial.printf("OK PONG Experiment_Flutter fw=%d\n", DAUCUS_FW_VERSION);
+        s_usb.printf("OK PONG Experiment_Flutter fw=%d\n", DAUCUS_FW_VERSION);
     } else if (!strcmp(cmd, "START")) {
         apply_command(DAUCUS_EXP_CMD_START, 0, 0);
-        Serial.println("OK START");
+        s_usb.println("OK START");
     } else if (!strcmp(cmd, "STOP")) {
         apply_command(DAUCUS_EXP_CMD_STOP, 0, 0);
-        Serial.println("OK STOP");
+        s_usb.println("OK STOP");
     } else if (!strcmp(cmd, "TARE")) {
         apply_command(DAUCUS_EXP_CMD_TARE, 0, 0);
-        Serial.println("OK TARE");
+        s_usb.println("OK TARE");
     } else if (!strcmp(cmd, "CFG") && a1 && a2) {
         const uint8_t g = (uint8_t)atoi(a1);
         const uint8_t r = (uint8_t)atoi(a2);
         const uint8_t m = a3 ? (uint8_t)atoi(a3) : s_ch_mask;
         apply_command(DAUCUS_EXP_CMD_CONFIG, g, (uint8_t)((r & 0x0Fu) | ((m & 0x0Fu) << 4)));
-        Serial.printf("OK CFG gain=%u rate=%u mask=%u\n", (unsigned)s_gain_code, (unsigned)s_rate_code, (unsigned)s_ch_mask);
+        s_usb.printf("OK CFG gain=%u rate=%u mask=%u\n", (unsigned)s_gain_code, (unsigned)s_rate_code, (unsigned)s_ch_mask);
     } else if (!strcmp(cmd, "ERASE")) {
-        if (s_recording) Serial.println("ERR stop recording first");
-        else { apply_command(DAUCUS_EXP_CMD_ERASE, 0, 0); Serial.println("OK ERASE started"); }
+        if (s_recording) s_usb.println("ERR stop recording first");
+        else { apply_command(DAUCUS_EXP_CMD_ERASE, 0, 0); s_usb.println("OK ERASE started"); }
     } else if (!strcmp(cmd, "DUMP")) {
-        if (s_recording || s_erasing) { Serial.println("ERR busy"); return; }
+        if (s_recording || s_erasing) { s_usb.println("ERR busy"); return; }
         s_dump_addr   = 0;
         s_dump_end    = s_write_addr;
         s_dump_active = true;
-        Serial.printf("EXPDUMP BEGIN %lu\n", (unsigned long)(s_dump_end / W25_PAGE_SIZE));
+        s_usb.printf("EXPDUMP BEGIN %lu\n", (unsigned long)(s_dump_end / W25_PAGE_SIZE));
     } else if (!strcmp(cmd, "DUMPSTOP")) {
         s_dump_active = false;
-        Serial.println("EXPDUMP ABORT");
+        s_usb.println("EXPDUMP ABORT");
     } else {
-        Serial.printf("ERR unknown '%s'\n", cmd);
+        s_usb.printf("ERR unknown '%s'\n", cmd);
     }
 }
 
@@ -593,14 +651,16 @@ static void usb_service(uint32_t now_ms)
         }
     }
 
+    s_usb.service();
+
     if (s_dump_active && Serial) {
         static const char hx[] = "0123456789abcdef";
         if (s_dump_addr >= s_dump_end) {
             s_dump_active = false;
-            Serial.println("EXPDUMP END");
+            s_usb.println("EXPDUMP END");
             return;
         }
-        if (Serial.availableForWrite() > 540) {
+        if (s_usb.room() > 2048u) {
             uint8_t pg[W25_PAGE_SIZE];
             w25_read(s_dump_addr, pg, W25_PAGE_SIZE);
             char line[W25_PAGE_SIZE * 2 + 8];
@@ -612,16 +672,16 @@ static void usb_service(uint32_t now_ms)
                 line[k++] = hx[pg[i] & 0x0F];
             }
             line[k++] = '\n';
-            Serial.write((const uint8_t *)line, (size_t)k);
+            s_usb.write((const uint8_t *)line, (size_t)k);
             s_dump_addr += W25_PAGE_SIZE;
         }
         return;
     }
 
     static uint32_t last_ms = 0;
-    if (Serial && (uint32_t)(now_ms - last_ms) >= 100u && Serial.availableForWrite() > 220) {
+    if (Serial && (uint32_t)(now_ms - last_ms) >= 100u && s_usb.room() > 2048u) {
         last_ms = now_ms;
-        Serial.printf(
+        s_usb.printf(
             "E {\"t\":%lu,\"ok\":1,\"fl\":%u,\"g\":%u,\"r\":%u,\"cm\":%u,\"hz\":%u,"
             "\"n\":%lu,\"kb\":[%u,%u],"
             "\"uv\":[%ld,%ld,%ld],\"rms\":[%u,%u,%u],\"pk\":[%u,%u,%u],\"f\":[%.1f,%.1f,%.1f]}\n",
@@ -682,18 +742,19 @@ void loop()
     const uint32_t now_ms = millis();
 
     // 1. Check pending command from Daucus over I2C (Core 1)
-    if (s_cmd_pending) {
+    if (s_sync_new) {
+        s_sync_new     = false;
+        s_flt_state    = s_sync_state;
+        s_last_sync_ms = now_ms;
+    }
+    while (s_cmd_q_n > 0) {
         daucus_exp_cmd_t cmd;
         critical_section_enter_blocking(&s_cs);
-        cmd = s_cmd_rx;
-        s_cmd_pending = false;
+        cmd = s_cmd_q[s_cmd_q_tail];
+        s_cmd_q_tail = (uint8_t)((s_cmd_q_tail + 1u) % CMD_Q_LEN);
+        s_cmd_q_n = (uint8_t)(s_cmd_q_n - 1u);
         critical_section_exit(&s_cs);
-
-        s_flt_state = cmd.flight_state;
-        if (cmd.cmd != DAUCUS_EXP_CMD_SYNC && cmd.seq != s_last_cmd_seq) {
-            s_last_cmd_seq = cmd.seq;
-            apply_command(cmd.cmd, cmd.arg0, cmd.arg1);
-        }
+        apply_command(cmd.cmd, cmd.arg0, cmd.arg1);
     }
 
     // 2. Check ongoing W25Q64 chip erase
@@ -735,7 +796,7 @@ void loop()
             }
         }
 
-        if (s_recording) flash_log_record(&rec);
+        if (s_recording) ring_push(&rec);
 
         hz_n++;
         if ((uint32_t)(now_ms - hz_t0) >= 500u) {
@@ -744,6 +805,8 @@ void loop()
             hz_t0 = now_ms;
         }
     }
+
+    if (s_recording && !on_pad()) (void)flash_step(false);
 
     // 4. Refresh I2C status snapshot at ~40 Hz & handle USB CLI
     static uint32_t last_pub_ms = 0;
@@ -770,8 +833,15 @@ static void exp_on_receive(int n)
         memcpy(&c, buf, sizeof(c));
         if (daucus_exp_cmd_valid(&c)) {
             critical_section_enter_blocking(&s_cs);
-            s_cmd_rx      = c;
-            s_cmd_pending = true;
+            s_sync_state = c.flight_state;
+            s_sync_new   = true;
+            // SYNC repeats the last used number, so a rebooted Daucus (numbers
+            // starting from 1 again) is not mistaken for a duplicate command.
+            if (c.cmd != DAUCUS_EXP_CMD_SYNC && c.seq != s_last_cmd_seq && s_cmd_q_n < CMD_Q_LEN) {
+                s_cmd_q[(s_cmd_q_tail + s_cmd_q_n) % CMD_Q_LEN] = c;
+                s_cmd_q_n = (uint8_t)(s_cmd_q_n + 1u);
+            }
+            s_last_cmd_seq = c.seq;
             critical_section_exit(&s_cs);
         }
     }

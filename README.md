@@ -2,6 +2,10 @@
 
 Jednoduchá a spolehlivá avionika pro malou raketu postavená na **Seeed Studio XIAO RP2350**, senzorovém modulu **Voltino TriSensePro** (ICM-42688-P + BMP580 + AK09918C), **GPS LK76** a rádiu **LoRa Ra-02 (433 MHz)**, doplněná o volitelnou **I2C experimentální desku** pro měření flutteru křidélek pomocí tenzometrů a 24bitových ADC **ADS1220**.
 
+| Daucus (Main) | Experiment (flutter) |
+|---|---|
+| ![Daucus Main](hardware/renders/Main_angle.jpg) | ![Experiment](hardware/renders/Exp_angle.jpg) |
+
 ---
 
 ## Co systém umí
@@ -11,12 +15,13 @@ Jednoduchá a spolehlivá avionika pro malou raketu postavená na **Seeed Studio
   - Fúze barometru BMP580 (50 Hz, teplotně kompenzovaný), IMU (1 kHz FIFO → 200 Hz epochy), magnetometru AK09918C a **GPS LK76** (automaticky přepnuto na 115200 baud / 5 Hz, kompenzace zpoždění).
 - **Vypouštění padáku v apogeu pomocí serva:**
   - Vícekriteriální detektor apogea: pokles výšky pod maximum + vertikální rychlost `vz` + blokování během hoření motoru (`> 2.5 g`) + záložní časovač.
-  - Ovládání primárního serva na `GPIO9` (kanál 1 konektoru `SR1_5V1`, volitelně `GPIO7`).
+  - Ovládání primárního serva na `GPIO9` (kanál 1 konektoru `SR1_5V1`). V klasickém režimu se současně ovládá i pomocné servo na `GPIO7` (kanál 2, `srv.aux_lock_us` / `srv.aux_deploy_us`).
+  - Bez funkčního IMU a barometru nelze ARMovat; při výpadku IMU za letu navigace pokračuje jen z barometru.
 - **Kontinuální LoRa telemetrie (433 MHz, Ra-02 / SX1278):**
-  - 60bajtový binární paket s CRC-16 odesílaný z druhého jádra (Core 1) — **5 Hz za letu**, **2 Hz na zemi / po přistání** (GPS vyhledávací maják).
+  - 64bajtový binární paket s CRC-16 odesílaný z druhého jádra (Core 1) — **5 Hz za letu**, **2 Hz na zemi / po přistání** (GPS vyhledávací maják).
   - Obsahuje polohu ENU, GPS souřadnice, výšku, max. výšku, rychlost, orientaci (kvaternion), stav padáku i živé hodnoty flutteru z experimentální desky.
 - **Záznam do interní flash XIAO RP2350 (`LittleFS`):**
-  - 50 Hz letový záznam (72 B / vzorek → > 4,5 minuty při 1 MB FS oddílu) a trvalé uložení parametrů/kalibrace (`/params.bin`).
+  - 50 Hz letový záznam (76 B / vzorek → přibližně 4,5 minuty při 1 MB FS oddílu; zapisuje se od startu, posledních ~4 s před ním drží RAM, takže čekání na rampě paměť nespotřebuje) a trvalé uložení parametrů/kalibrace (`/params.bin`).
 - **Volitelná experimentální deska (`Experiment_Flutter`, I2C adresa `0x42`):**
   - Může a nemusí být připojená — Daucus ji automaticky detekuje po I2C (konektor `I2C` uSup). Při odpojení letí Daucus zcela normálně bez chyby.
   - Měří 3 (až 6) tenzometrických kanálů diferenciálně proti střední referenci `AN0` (`AVDD/2`) přes **2× ADS1220** (24 bit, Turbo 2000 SPS, PGA až 128×).
@@ -35,10 +40,12 @@ Jednoduchá a spolehlivá avionika pro malou raketu postavená na **Seeed Studio
 ```
 DaucusFlightComputer/
 ├── hardware/
-│   ├── Daucus-12-01.enet        # Netlist letového počítače Daucus
-│   ├── experiment-12-01.enet    # Netlist experimentální desky (flutter)
+│   ├── Daucus-12-24.enet        # Netlist letového počítače Daucus
+│   ├── experiment-12-24.enet    # Netlist experimentální desky (flutter)
+│   ├── renders/                 # Rendery obou desek (shora, zdola, šikmo)
+│   ├── 3d/                      # Zazipované STEP sestavy desek + modely modulů
 │   └── PINOUT.md                # Kompletní tabulka zapojení obou desek (vč. TVC)
-├── common/                      # Sdílené hlavičky (Kalman, TVC PID, protokol, parametry)
+├── common/                      # Sdílené hlavičky (Kalman, TVC PID, protokol, parametry, NMEA, USB buffer)
 ├── Daucus_FC/                   # Firmware hlavního letového počítače (XIAO RP2350)
 ├── Experiment_Flutter/          # Firmware experimentální desky (XIAO RP2350, I2C 0x42)
 ├── Ground_Receiver/             # LoRa 433 MHz pozemní přijímač (Pico 2 / XIAO RP2350)
@@ -52,6 +59,7 @@ DaucusFlightComputer/
 ├── tools/
 │   ├── setup_arduino.sh         # Instalace arduino-cli, jádra rp2040 a knihoven
 │   ├── arduino_build.sh         # Reálná kompilace všech sketchů
+│   ├── check_pinout.py          # Kontrola pinů firmwaru proti netlistům
 │   └── daucus_log.py            # CLI dekodér binárních logů do CSV
 └── test/                        # C++ a Python unit testy + kontrola sync hlaviček
 ```
@@ -94,7 +102,7 @@ Aplikace po připojení automaticky rozpozná připojenou desku (`Daucus_FC`, `G
 ## Ověření z příkazové řádky (Linux / CI)
 
 ```bash
-make -C test check          # host C++ testy (Kalman, apogeum, CRC) + sync hlaviček + Python testy
+make -C test check          # host C++ testy (Kalman, apogeum, CRC, NMEA) + sync hlaviček + kontrola pinoutu + Python testy
 ./tools/setup_arduino.sh    # jednorázová instalace arduino-cli + rp2040 + knihoven
 ./tools/arduino_build.sh    # kompilace všech 5 konfigurací firmwaru
 ```
