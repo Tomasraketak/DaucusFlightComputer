@@ -22,6 +22,10 @@ typedef struct {
     float P[3][3];    // covariance
 } daucus_kf_t;
 
+// Process noise used when the IMU is lost and the motion is unknown to the
+// filter: large enough that vz follows the barometer through burnout & apogee.
+#define DAUCUS_KF_NO_IMU_PSD   12.0f
+
 static inline void daucus_kf_reset(daucus_kf_t *k, float p0, float v0,
                                    float sig_p, float sig_v, float sig_b)
 {

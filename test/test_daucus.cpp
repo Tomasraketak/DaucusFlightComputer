@@ -7,6 +7,7 @@
 #include "../common/daucus_protocol.h"
 #include "../common/daucus_params.h"
 #include "../common/daucus_tvc.h"
+#include "../common/daucus_nmea.h"
 
 static int s_fails = 0;
 
@@ -210,8 +211,79 @@ static void test_tvc_controller(void)
     CHECK(daucus_tvc_deg_to_us(4.0f, 1500.0f, 25.0f, -1.0f) == 1400, "TVC deg->us -sign");
 }
 
+static bool nmea_send(DaucusNmea &n, const char *body, uint32_t ms, uint8_t cs_error = 0)
+{
+    uint8_t cs = cs_error;
+    for (const char *p = body; *p; p++) cs ^= (uint8_t)*p;
+    char line[128];
+    std::snprintf(line, sizeof(line), "$%s*%02X\r\n", body, cs);
+    bool news = false;
+    for (const char *p = line; *p; p++) news |= n.feed(*p, ms);
+    return news;
+}
+
+static void test_nmea(void)
+{
+    static const char GGA[] = "GNGGA,120000.000,4911.7030,N,01636.4100,E,1,09,1.2,210.5,M,43.0,M,,";
+    static const char RMC[] = "GNRMC,120000.000,A,4911.7030,N,01636.4100,E,10.0,90.0,241226,,,A";
+    DaucusNmea n;
+    n.begin();
+    // Receivers that send RMC first: must pair by UTC time, not by arrival order
+    CHECK(!nmea_send(n, RMC, 100), "RMC alone has no sats/altitude yet");
+    CHECK(nmea_send(n, GGA, 110) && n.fix().t_ms == 110, "GGA after RMC completes the epoch");
+    CHECK(!nmea_send(n, "GNRMC,120000.200,A,4911.7031,N,01636.4100,E,10.0,90.0,241226,,,A", 300),
+          "RMC of the next epoch must not reuse the previous position");
+    n.begin();
+    CHECK(!nmea_send(n, GGA, 1000), "GGA must wait for the RMC of the same epoch");
+    CHECK(nmea_send(n, RMC, 1010), "RMC completes the epoch");
+    CHECK(n.fix().valid && n.fix().fix == 3 && n.fix().sats == 9, "fix quality");
+    CHECK(std::abs(n.fix().lat_1e7 - 491950500) <= 1, "latitude");
+    CHECK(std::abs(n.fix().lon_1e7 - 166068333) <= 1, "longitude");
+    CHECK(std::fabs(n.fix().vel_e - 5.14444f) < 1e-3f && std::fabs(n.fix().vel_n) < 1e-3f, "velocity");
+    CHECK(n.fix().t_ms == 1010 && n.fix().hdop_x10 == 12, "time stamp & HDOP");
+
+    CHECK(!nmea_send(n, "GNGGA,120000.200,4999.7030,N,01636.4100,E,1,09,1.2,210.5,M,43.0,M,,", 1200, 0x01),
+          "corrupted sentence is ignored");
+    CHECK(n.bad_count() == 1 && std::abs(n.fix().lat_1e7 - 491950500) <= 1, "corrupted position not used");
+    CHECK(!nmea_send(n, RMC, 9000), "RMC must not revive an old GGA position");
+
+    CHECK(nmea_send(n, "GNRMC,120001.000,V,,,,,,,241226,,,N", 9100) && !n.fix().valid, "RMC V = fix lost");
+    for (const char *p = "$GNGGA,1,2,3\r\n$\r\n$*\r\n$GNRMC*\r\n"; *p; p++)
+        CHECK(!n.feed(*p, 9200), "garbage is ignored");
+}
+
+/** IMU dies during the burn: apogee has to come from the barometer alone. */
+static void test_apogee_without_imu(void)
+{
+    daucus_kf_t k;
+    daucus_kf_reset(&k, 0.0f, 0.0f, 0.5f, 0.5f, 0.5f);
+    daucus_apogee_t ap;
+    daucus_apogee_reset(&ap);
+    daucus_apogee_cfg_t cfg = {};
+    cfg.min_time_s = 1.5f; cfg.min_alt_m = 10.0f; cfg.drop_m = 1.5f;
+    cfg.vz_thresh_mps = 0.5f; cfg.hold_ms = 150; cfg.backup_s = 0.0f;   // no timer to help
+
+    float alt = 0.0f, vz = 0.0f, t_apo = 0.0f, t_trig = 0.0f;
+    std::srand(1);
+    for (int i = 1; i <= 750 && t_trig == 0.0f; i++) {                  // 50 Hz, 15 s
+        const float t = i * 0.02f;
+        const float a = (t <= 1.5f) ? 50.0f : -9.81f;
+        vz += a * 0.02f; alt += vz * 0.02f;
+        if (vz <= 0.0f && t_apo == 0.0f) t_apo = t;
+        if (t < 0.8f) daucus_kf_predict(&k, a, 0.02f, 0.35f, 0.02f);
+        else          daucus_kf_predict(&k, 0.0f, 0.02f, DAUCUS_KF_NO_IMU_PSD, 0.0f);
+        const float noise = ((float)(std::rand() % 1000) / 500.0f - 1.0f) * 0.5f;
+        daucus_kf_correct(&k, 0, alt + noise, 0.45f * 0.45f, 5.0f);
+        if (daucus_apogee_step(&ap, &cfg, k.x[0], k.x[1], 1.0f, t, (uint32_t)(i * 20)) != DAUCUS_APOGEE_NONE)
+            t_trig = t;
+    }
+    CHECK(t_trig > t_apo && t_trig < t_apo + 1.5f, "apogee without IMU within 1.5 s after the real one");
+}
+
 int main(void)
 {
+    test_nmea();
+    test_apogee_without_imu();
     test_kf_predict_and_correct();
     test_apogee_detector_nominal_flight();
     test_apogee_burnout_lockout_and_timeout();

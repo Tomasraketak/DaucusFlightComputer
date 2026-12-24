@@ -1,7 +1,7 @@
 // =====================================================================
 //  Daucus — LoRa 433 MHz Ground Receiver
 //
-//  Receives Daucus_FC telemetry packets (daucus_tlm_t, 58 B, CRC16) and
+//  Receives Daucus_FC telemetry packets (daucus_tlm_t, 64 B, CRC16) and
 //  forwards them as JSON lines ("L {...}") over USB Serial to
 //  Diagnostics/daucus_diag.py.
 //
@@ -23,7 +23,7 @@
 #endif
 
 #if RECEIVER_BOARD_DAUCUS
-// Second Daucus XIAO RP2350 PCB (hardware/Daucus-12-01.enet)
+// Second Daucus XIAO RP2350 PCB (hardware/Daucus-12-24.enet)
 static const uint8_t RX_PIN_SCK  = 10;
 static const uint8_t RX_PIN_MOSI = 11;
 static const uint8_t RX_PIN_MISO = 12;
@@ -43,6 +43,7 @@ static const uint8_t RX_PIN_DIO0 = 21;
 static uint32_t s_rx_ok  = 0;
 static uint32_t s_rx_bad = 0;
 static bool     s_lora_ok = false;
+static long     s_freq_hz = (long)DAUCUS_LORA_FREQ_HZ;
 
 static void handle_cmd(char *line)
 {
@@ -52,12 +53,27 @@ static void handle_cmd(char *line)
     } else if (!strncmp(line, "FREQ ", 5)) {
         const float mhz = (float)atof(line + 5);
         if (mhz >= 430.0f && mhz <= 440.0f) {
-            LoRa.setFrequency((long)lrintf(mhz * 1e6f));
+            s_freq_hz = (long)lrintf(mhz * 1e6f);
+            if (s_lora_ok) {
+                LoRa.idle();
+                LoRa.setFrequency(s_freq_hz);
+            }
             Serial.printf("OK FREQ %.3f\n", (double)mhz);
         } else {
             Serial.println("ERR FREQ range 430..440");
         }
     }
+}
+
+static void radio_begin(void)
+{
+    s_lora_ok = LoRa.begin(s_freq_hz) != 0;
+    if (!s_lora_ok) return;
+    LoRa.setSpreadingFactor(DAUCUS_LORA_SF);
+    LoRa.setSignalBandwidth((long)DAUCUS_LORA_BW_HZ);
+    LoRa.setCodingRate4(DAUCUS_LORA_CR4);
+    LoRa.setPreambleLength(DAUCUS_LORA_PREAMBLE);
+    LoRa.enableCrc();
 }
 
 void setup()
@@ -70,14 +86,7 @@ void setup()
 
     LoRa.setSPI(SPI1);
     LoRa.setPins(RX_PIN_CS, RX_PIN_RST, RX_PIN_DIO0);
-    if (LoRa.begin((long)DAUCUS_LORA_FREQ_HZ)) {
-        LoRa.setSpreadingFactor(DAUCUS_LORA_SF);
-        LoRa.setSignalBandwidth((long)DAUCUS_LORA_BW_HZ);
-        LoRa.setCodingRate4(DAUCUS_LORA_CR4);
-        LoRa.setPreambleLength(DAUCUS_LORA_PREAMBLE);
-        LoRa.enableCrc();
-        s_lora_ok = true;
-    }
+    radio_begin();
 }
 
 void loop()
@@ -95,7 +104,14 @@ void loop()
         }
     }
 
-    if (!s_lora_ok) return;
+    if (!s_lora_ok) {
+        static uint32_t last_try = 0;
+        if ((uint32_t)(millis() - last_try) >= 3000u) {
+            radio_begin();
+            last_try = millis();
+        }
+        return;
+    }
 
     const int sz = LoRa.parsePacket();
     if (sz <= 0) return;

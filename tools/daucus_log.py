@@ -3,7 +3,7 @@
 Daucus — Flight & Flutter Experiment Binary Log Decoder / CSV Exporter
 
 Decodes:
-  1. Daucus_FC LittleFS flight logs (64-byte daucus_log_rec_t records)
+  1. Daucus_FC LittleFS flight logs (76-byte daucus_log_rec_t records)
   2. Experiment_Flutter W25Q64 logs (24-byte daucus_exp_rec_t records in 256-B pages)
 
 Usage:

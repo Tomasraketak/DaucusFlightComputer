@@ -216,7 +216,7 @@ class SerialWorker(QtCore.QObject):
 
     def _run_demo(self):
         self.status_changed.emit(True, "DEMO simulace (bez HW)")
-        self.line_rx.emit("OK PONG Daucus_FC fw=110")
+        self.line_rx.emit("OK PONG Daucus_FC fw=120")
         t0 = time.monotonic()
         st = 1  # IDLE
         t_launch = None
@@ -403,7 +403,7 @@ class SerialWorker(QtCore.QObject):
             lora_n += 1
 
             s_pkt = {
-                "t": t_ms, "tf": tf_ms, "fw": 110, "st": st, "fl": fl,
+                "t": t_ms, "tf": tf_ms, "fw": 120, "st": st, "fl": fl,
                 "p": [round(px, 2), round(py, 2), round(pz, 2)],
                 "v": [round(vx, 2), round(vy, 2), round(vz, 2)],
                 "a": [0.0, 0.0, round((ag - 1.0) * 9.81, 2)],
@@ -917,7 +917,7 @@ class DaucusDiagWindow(QtWidgets.QMainWindow):
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(12)
 
-        c = Card("Interní flash XIAO RP2350 (LittleFS)", "50 Hz letové záznamy (72 B / záznam)")
+        c = Card("Interní flash XIAO RP2350 (LittleFS)", "50 Hz letové záznamy (76 B / záznam)")
         r = QtWidgets.QHBoxLayout()
         for txt, fn, kind in (
             ("Načíst seznam letů", lambda: self._cmd("LOG LIST"), ""),

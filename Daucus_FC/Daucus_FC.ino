@@ -3,7 +3,7 @@
 //
 //  Target: Seeed Studio XIAO RP2350 (arduino-pico core)
 //          Arduino IDE: Tools -> Flash Size -> "2MB (Sketch: 1MB, FS: 1MB)"
-//  Hardware: hardware/Daucus-12-01.enet
+//  Hardware: hardware/Daucus-12-24.enet
 //
 //  Required libraries:
 //    - Voltino_TriSense_Library (>= 1.7.1)
@@ -29,7 +29,6 @@
 #include <LoRa.h>
 #include <Adafruit_NeoPixel.h>
 #include <TriSense.h>
-#include "hardware/watchdog.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -50,14 +49,15 @@ bool core1_separate_stack = true;  // INSLIB needs ~6.8 kB stack on Core 0
 #include "daucus_params.h"
 #include "daucus_tvc.h"
 #include "daucus_imu_compat.h"
+#include "daucus_nmea.h"
+#include "daucus_usb_tx.h"
 
 // Forward declarations for Arduino IDE auto-prototyping safety
-struct GpsFix;
 struct AttitudeSnap;
 struct LoraSnapshot;
 
 // =====================================================================
-//  1. HARDWARE PINOUT (from hardware/Daucus-12-01.enet)
+//  1. HARDWARE PINOUT (from hardware/Daucus-12-24.enet)
 // =====================================================================
 // Voltino TriSensePro (U28): IMU on SPI0, BMP580 + AK09918C on I2C0
 static const uint8_t DAUCUS_PIN_IMU_SCK    = 2;    // D8
@@ -67,7 +67,9 @@ static const uint8_t DAUCUS_PIN_IMU_CS     = 5;    // D3
 static const uint8_t DAUCUS_PIN_I2C_SDA    = 16;   // D14 (I2C0 / Wire)
 static const uint8_t DAUCUS_PIN_I2C_SCL    = 17;   // D13 (I2C0 / Wire)
 
-// LK76 GPS (GPS1 / uGPS) on hardware UART0 (Serial1)
+// LK76 GPS on hardware UART0 (Serial1).
+//   Header GPS : 1=GND 2=GPIO1(RX) 3=GPIO0(TX) 4=nc 5=3V3
+//   uSup uGPS  : 1=GND 2=3V3 3=GPIO0(TX) 4=GPIO1(RX)
 static const uint8_t DAUCUS_PIN_GPS_TX     = 0;    // D6 (RP2350 TX -> GPS RX)
 static const uint8_t DAUCUS_PIN_GPS_RX     = 1;    // D7 (RP2350 RX <- GPS TX)
 
@@ -98,20 +100,6 @@ static const float    GYRO_CAL_MAX_DPS     = 10.0f;
 // =====================================================================
 //  2. DATA STRUCTURES & SHARED STATE
 // =====================================================================
-struct GpsFix {
-    int32_t  lat_1e7;
-    int32_t  lon_1e7;
-    float    alt_msl_m;
-    float    vel_e;
-    float    vel_n;
-    uint32_t utc_ms;
-    uint8_t  sats;
-    uint8_t  fix;          // 0=none, 2=2D, 3=3D
-    uint8_t  hdop_x10;
-    uint32_t t_ms;
-    bool     valid;
-};
-
 struct AttitudeSnap {
     float R[3][3];         // body -> pad-ENU
     float q[4];            // (w, x, y, z) body -> pad-ENU
@@ -129,7 +117,6 @@ struct LoraSnapshot {
     uint32_t     period_ms;
     uint32_t     freq_hz;
     uint8_t      tx_dbm;
-    bool         reconfig;
 };
 
 // Parameters
@@ -149,6 +136,7 @@ static Servo             s_servo1;
 static Servo             s_servo2;
 static Servo             s_servo_chute;     // used on GPIO28/27 when TVC owns GPIO9/7
 static uint8_t           s_chute_attached_pin = 0;
+static DaucusUsbTx       s_usb;             // all USB output goes through this ring
 static Adafruit_NeoPixel s_rgb(1, DAUCUS_PIN_RGB, NEO_GRB + NEO_KHZ800);
 
 // TVC controller state
@@ -163,6 +151,7 @@ static float             s_pad_pressure   = 101325.0f;
 static float             s_baro_h_scale   = 288.15f / 0.0065f;
 static float             s_last_pressure  = 101325.0f;
 static float             s_last_temp_c    = 20.0f;
+static float             s_pad_press_lpf  = 0.0f;  // ~1 s average, becomes the pad reference on ARM
 static bool              s_have_origin    = false;
 static int32_t           s_origin_lat     = 0;
 static int32_t           s_origin_lon     = 0;
@@ -180,6 +169,8 @@ static uint32_t          s_launch_ms      = 0;
 static uint32_t          s_apogee_ms      = 0;
 static uint32_t          s_landed_ms      = 0;
 static uint32_t          s_quiet_since_ms = 0;
+static uint32_t          s_hi_g_since_ms  = 0;
+static uint32_t          s_att_fresh_ms   = 0;     // last INS epoch (IMU health)
 static bool              s_trh_was_in     = false;
 static bool              s_chute_deployed = false;
 static uint32_t          s_servo_dep_ms   = 0;
@@ -203,9 +194,17 @@ static bool              s_logging        = false;
 static File              s_log_file;
 static uint16_t          s_log_flight_id  = 0;
 static uint32_t          s_log_rec_count  = 0;
-static const uint16_t    LOG_CHUNK_RECS   = 32;  // 32 * 64 B = 2048 B per LittleFS write
-static daucus_log_rec_t  s_log_buf[LOG_CHUNK_RECS];
-static uint16_t          s_log_buf_n      = 0;
+static uint32_t          s_log_dropped    = 0;
+static const uint16_t    LOG_CHUNK_RECS   = 32;    // 32 * 76 B = 2432 B per LittleFS write
+static const uint16_t    LOG_RING_RECS    = 1024;  // 78 kB of RAM = 20 s at 50 Hz
+static const uint16_t    LOG_PRE_RECS     = 200;   // 4 s kept from before liftoff
+static const uint32_t    LOG_FS_RESERVE   = 16384; // params.bin must always fit
+static daucus_log_rec_t  s_log_ring[LOG_RING_RECS];
+static uint16_t          s_log_tail       = 0;
+static uint16_t          s_log_n          = 0;
+static bool              s_log_hold       = false; // ARMED: keep in RAM only
+static uint32_t          s_fs_total       = 0;     // cached: LittleFS.info() walks the whole FS
+static uint32_t          s_fs_used        = 0;
 static bool              s_dump_active    = false;
 static File              s_dump_file;
 
@@ -218,7 +217,6 @@ static volatile uint32_t s_tlm_seq        = 0;
 static LoraSnapshot      s_tlm_shared;
 static volatile bool     s_lora_ok        = false;
 static volatile uint32_t s_lora_tx_count  = 0;
-static volatile bool     s_lora_reconfig  = false;
 
 // Buzzer queue (simple non-blocking tone sequence)
 static uint32_t          s_buzz_off_ms    = 0;
@@ -227,6 +225,11 @@ static uint32_t          s_last_beacon_ms = 0;
 // =====================================================================
 //  3. CROSS-CORE HANDOVER & HELPERS
 // =====================================================================
+static inline bool state_in_flight(void)
+{
+    return s_state == DAUCUS_ST_ASCENT || s_state == DAUCUS_ST_APOGEE || s_state == DAUCUS_ST_DESCENT;
+}
+
 static inline void gps_publish(const GpsFix *g)
 {
     s_gps_seq++;
@@ -437,11 +440,20 @@ static void tvc_center(void)
     tvc_apply_deg(0.0f, 0.0f);
 }
 
+// Channel 2 (GPIO7) as backup parachute servo: only in classic mode and only
+// when it is not the primary channel already (in TVC mode it is TVC Y).
+static void servo_write_aux(uint16_t us)
+{
+    if (tvc_enabled() || chute_servo_pin() == DAUCUS_PIN_SERVO2) return;
+    servo_write_ch(2, us);
+}
+
 static void servo_lock_parachute(void)
 {
     s_chute_deployed = false;
     s_flags &= (uint16_t)~DAUCUS_FL_CHUTE_DEP;
     servo_write_primary((uint16_t)lrintf(PRM(SRV_LOCK_US)));
+    servo_write_aux((uint16_t)lrintf(PRM(SRV_AUX_LOCK_US)));
 }
 
 static void servo_deploy_parachute(uint32_t now_ms)
@@ -450,7 +462,30 @@ static void servo_deploy_parachute(uint32_t now_ms)
     s_servo_dep_ms   = now_ms;
     s_flags |= DAUCUS_FL_CHUTE_DEP;
     servo_write_primary((uint16_t)lrintf(PRM(SRV_DEPLOY_US)));
+    servo_write_aux((uint16_t)lrintf(PRM(SRV_AUX_DEP_US)));
     buzz_start(4000, 350);
+}
+
+// (Re)assign GPIO9/7/28/27 after boot or after srv.pin / tvc.enable changed.
+static void actuators_begin(void)
+{
+    if (s_servo1.attached())      s_servo1.detach();
+    if (s_servo2.attached())      s_servo2.detach();
+    if (s_servo_chute.attached()) s_servo_chute.detach();
+    noTone(DAUCUS_PIN_BUZZER);
+    s_buzz_off_ms   = 0;
+    s_tvc_circle_on = false;
+
+    if (buzz_pin_free()) {
+        pinMode(DAUCUS_PIN_BUZZER, OUTPUT);
+        digitalWrite(DAUCUS_PIN_BUZZER, LOW);
+    }
+    if (rgb_pin_free()) {
+        s_rgb.begin();
+        s_rgb.setBrightness(60);
+    }
+    tvc_center();
+    servo_lock_parachute();
 }
 
 static void servo_service(uint32_t now_ms)
@@ -527,59 +562,109 @@ static uint16_t log_next_flight_id(void)
     return (uint16_t)(best + 1u);
 }
 
-static uint32_t fs_free_bytes(void)
+static void fs_refresh(void)
 {
-    if (!s_fs_ok) return 0;
     FSInfo info;
-    if (!LittleFS.info(info)) return 0;
-    return (info.totalBytes > info.usedBytes) ? (info.totalBytes - info.usedBytes) : 0;
-}
-
-static void log_flush(void)
-{
-    if (!s_logging || !s_log_file || s_log_buf_n == 0) return;
-    // Keep 16 KB reserved so params.bin can always be written
-    if (fs_free_bytes() < 16384u) {
-        s_log_buf_n = 0;
-        return;
+    if (s_fs_ok && LittleFS.info(info)) {
+        s_fs_total = (uint32_t)info.totalBytes;
+        s_fs_used  = (uint32_t)info.usedBytes;
     }
-    s_log_file.write((const uint8_t *)s_log_buf, s_log_buf_n * sizeof(daucus_log_rec_t));
-    s_log_file.flush();
-    s_log_rec_count += s_log_buf_n;
-    s_log_buf_n = 0;
 }
 
-static void log_start(void)
+static inline uint32_t fs_free_bytes(void)
 {
-    if (!s_fs_ok || s_logging) return;
-    if (fs_free_bytes() < 24576u) return;
+    return (s_fs_total > s_fs_used) ? (s_fs_total - s_fs_used) : 0u;
+}
+
+static void log_path(char *out, size_t n)
+{
+    snprintf(out, n, "/flt_%03u.bin", (unsigned)s_log_flight_id);
+}
+
+/** Write one contiguous chunk of the RAM ring to flash. */
+static void log_write_chunk(void)
+{
+    uint16_t k = s_log_n;
+    if (k > LOG_CHUNK_RECS)             k = LOG_CHUNK_RECS;
+    if (k > LOG_RING_RECS - s_log_tail) k = (uint16_t)(LOG_RING_RECS - s_log_tail);
+    if (k == 0) return;
+    const uint32_t bytes = (uint32_t)k * sizeof(daucus_log_rec_t);
+    if (fs_free_bytes() >= LOG_FS_RESERVE + bytes &&
+        s_log_file.write((const uint8_t *)&s_log_ring[s_log_tail], bytes) == bytes) {
+        s_log_file.flush();
+        s_fs_used       += bytes;
+        s_log_rec_count += k;
+    } else {
+        s_log_dropped += k;
+    }
+    s_log_tail = (uint16_t)((s_log_tail + k) % LOG_RING_RECS);
+    s_log_n    = (uint16_t)(s_log_n - k);
+}
+
+/**
+ * Called every loop. A flash write stalls both cores for tens of ms, so it is
+ * paced, and postponed while TVC steers unless the RAM ring is getting full.
+ */
+static void log_service(uint32_t now_ms, bool defer)
+{
+    static uint32_t last_ms = 0;
+    if (!s_logging || s_log_hold || s_log_n < LOG_CHUNK_RECS) return;
+    if (defer && s_log_n < (LOG_RING_RECS / 4u) * 3u) return;
+    if ((uint32_t)(now_ms - last_ms) < 150u) return;
+    last_ms = now_ms;
+    log_write_chunk();
+}
+
+static bool log_start(void)
+{
+    if (s_logging) return true;
+    if (!s_fs_ok) return false;
+    fs_refresh();
+    if (fs_free_bytes() < LOG_FS_RESERVE + 8192u) return false;
     s_log_flight_id = log_next_flight_id();
     char path[24];
-    snprintf(path, sizeof(path), "/flt_%03u.bin", (unsigned)s_log_flight_id);
+    log_path(path, sizeof(path));
     s_log_file = LittleFS.open(path, "w");
-    if (!s_log_file) return;
+    if (!s_log_file) return false;
     s_log_rec_count = 0;
-    s_log_buf_n     = 0;
+    s_log_dropped   = 0;
+    s_log_tail      = 0;
+    s_log_n         = 0;
+    s_log_hold      = false;
     s_logging       = true;
     s_flags |= DAUCUS_FL_LOGGING;
+    return true;
 }
 
 static void log_stop(void)
 {
     if (!s_logging) return;
-    log_flush();
-    if (s_log_file) s_log_file.close();
-    s_logging = false;
+    const bool never_flew = s_log_hold;
+    while (!never_flew && s_log_n > 0) log_write_chunk();
+    s_log_file.close();
+    if (never_flew) {                    // disarmed on the pad: drop the empty file
+        char path[24];
+        log_path(path, sizeof(path));
+        LittleFS.remove(path);
+    }
+    s_log_n    = 0;
+    s_log_hold = false;
+    s_logging  = false;
     s_flags &= (uint16_t)~DAUCUS_FL_LOGGING;
+    fs_refresh();
 }
 
 static void log_append(const daucus_log_rec_t *r)
 {
     if (!s_logging) return;
-    s_log_buf[s_log_buf_n++] = *r;
-    if (s_log_buf_n >= LOG_CHUNK_RECS) {
-        log_flush();
+    const uint16_t limit = s_log_hold ? LOG_PRE_RECS : LOG_RING_RECS;
+    while (s_log_n >= limit) {           // forget the oldest record
+        s_log_tail = (uint16_t)((s_log_tail + 1u) % LOG_RING_RECS);
+        s_log_n--;
+        if (!s_log_hold) s_log_dropped++;
     }
+    s_log_ring[(s_log_tail + s_log_n) % LOG_RING_RECS] = *r;
+    s_log_n++;
 }
 
 // =====================================================================
@@ -972,7 +1057,31 @@ static void exp_poll(uint32_t now_ms)
         s_flags |= DAUCUS_FL_EXP_OK;
         if (st.flags & DAUCUS_EXP_FL_RECORDING) s_flags |= DAUCUS_FL_EXP_REC;
         else                                    s_flags &= (uint16_t)~DAUCUS_FL_EXP_REC;
+
+        // Keep the board's ADC gain / rate equal to exp.gain_code / exp.rate_code
+        static uint32_t last_cfg_ms = 0;
+        const uint8_t g = (uint8_t)lrintf(PRM(EXP_GAIN_CODE));
+        const uint8_t d = (uint8_t)lrintf(PRM(EXP_RATE_CODE));
+        if ((st.gain_code != g || st.rate_code != d) && !(st.flags & DAUCUS_EXP_FL_RECORDING) &&
+            (uint32_t)(now_ms - last_cfg_ms) >= 1000u) {
+            last_cfg_ms = now_ms;
+            exp_send_cmd(DAUCUS_EXP_CMD_CONFIG, g, d, now_ms);
+        }
     }
+}
+
+/** Channel with the strongest flutter (0 when the board is not connected). */
+static void exp_peak_channel(uint16_t *rms_uv, uint16_t *freq_x10)
+{
+    uint16_t rms = 0, f = 0;
+    for (int i = 0; s_exp_present && i < 3; i++) {
+        if (s_exp_st.rms_uv[i] >= rms) {
+            rms = s_exp_st.rms_uv[i];
+            f   = s_exp_st.freq_hz_x10[i];
+        }
+    }
+    *rms_uv   = rms;
+    *freq_x10 = f;
 }
 
 // =====================================================================
@@ -995,9 +1104,15 @@ static void enter_state(daucus_state_t next, uint32_t now_ms)
         daucus_tvc_reset(&s_tvc);
         if (tvc_enabled()) tvc_center();
         servo_lock_parachute();
-        estimator_set_pad_ref(s_last_pressure, s_last_temp_c);
+        estimator_set_pad_ref(s_pad_press_lpf, s_last_temp_c);
         daucus_apogee_reset(&s_apogee);
-        log_start();
+        s_hi_g_since_ms  = 0;
+        s_quiet_since_ms = 0;
+        // On the pad only the last 4 s are kept in RAM. Writing from ARM on would
+        // fill the 1 MB partition in 4.5 min and leave no room for the flight.
+        log_stop();
+        if (log_start()) s_log_hold = true;
+        else             s_usb.println("WARN LOG not recording: flash full or missing FS partition");
         if (s_exp_present && PRM(EXP_AUTO_REC) > 0.5f) {
             exp_send_cmd(DAUCUS_EXP_CMD_TARE, 0, 0, now_ms);
             exp_send_cmd(DAUCUS_EXP_CMD_START, 0, 0, now_ms);
@@ -1008,7 +1123,8 @@ static void enter_state(daucus_state_t next, uint32_t now_ms)
         s_launch_ms = now_ms;
         daucus_tvc_reset(&s_tvc);
         daucus_apogee_reset(&s_apogee);
-        if (!s_logging) log_start();
+        if (!s_logging) (void)log_start();
+        s_log_hold = false;
         if (s_exp_present && PRM(EXP_AUTO_REC) > 0.5f && !(s_flags & DAUCUS_FL_EXP_REC))
             exp_send_cmd(DAUCUS_EXP_CMD_START, 0, 0, now_ms);
         break;
@@ -1019,6 +1135,7 @@ static void enter_state(daucus_state_t next, uint32_t now_ms)
         servo_deploy_parachute(now_ms);
         break;
     case DAUCUS_ST_DESCENT:
+        s_quiet_since_ms = 0;
         break;
     case DAUCUS_ST_LANDED:
         s_landed_ms = now_ms;
@@ -1059,18 +1176,17 @@ static void flight_sm_step(float accel_g, uint32_t now_ms)
     switch (s_state) {
     case DAUCUS_ST_ARMED: {
         // Detect liftoff by high acceleration, altitude climb, or pulled breakwire
-        static uint32_t hi_g_since = 0;
         const bool g_trig = (accel_g >= PRM(LAUNCH_G));
         if (g_trig) {
-            if (hi_g_since == 0) hi_g_since = now_ms ? now_ms : 1u;
+            if (s_hi_g_since_ms == 0) s_hi_g_since_ms = now_ms ? now_ms : 1u;
         } else {
-            hi_g_since = 0;
+            s_hi_g_since_ms = 0;
         }
-        const bool g_confirmed   = (hi_g_since != 0 && (uint32_t)(now_ms - hi_g_since) >= 60u);
+        const bool g_confirmed   = (s_hi_g_since_ms != 0 && (uint32_t)(now_ms - s_hi_g_since_ms) >= 60u);
         const bool alt_confirmed = (alt_m >= PRM(LAUNCH_ALT_M) && vz >= 3.0f);
         const bool trh_pulled    = (trh_mode == 1 && s_trh_was_in && !trh_in && accel_g > 1.6f);
         if (g_confirmed || alt_confirmed || trh_pulled) {
-            hi_g_since = 0;
+            s_hi_g_since_ms = 0;
             enter_state(DAUCUS_ST_ASCENT, now_ms);
         }
         break;
@@ -1138,40 +1254,50 @@ static void usb_handle_cmd(char *line)
     if (!cmd) return;
 
     if (!strcmp(cmd, "PING")) {
-        Serial.printf("OK PONG Daucus_FC fw=%d\n", DAUCUS_FW_VERSION);
+        s_usb.printf("OK PONG Daucus_FC fw=%d\n", DAUCUS_FW_VERSION);
         return;
     }
     if (!strcmp(cmd, "ARM")) {
         if (s_state != DAUCUS_ST_IDLE && s_state != DAUCUS_ST_LANDED) {
-            Serial.println("ERR ARM only from IDLE/LANDED");
+            s_usb.println("ERR ARM only from IDLE/LANDED");
+            return;
+        }
+        if (!(s_flags & DAUCUS_FL_IMU_OK) || !(s_flags & DAUCUS_FL_BARO_OK)) {
+            s_usb.println("ERR ARM IMU/baro not OK");
             return;
         }
         enter_state(DAUCUS_ST_ARMED, millis());
-        Serial.println("OK ARMED");
+        s_usb.println("OK ARMED");
+        return;
+    }
+    // Nothing below may disturb the estimator, servos or flash during a flight
+    if (state_in_flight() && (!strcmp(cmd, "ZERO") || !strcmp(cmd, "RESET_KF") ||
+        (!strcmp(cmd, "PARAM") && a1 && strcmp(a1, "LIST")))) {
+        s_usb.println("ERR not allowed in flight");
         return;
     }
     if (!strcmp(cmd, "DISARM")) {
         enter_state(DAUCUS_ST_IDLE, millis());
-        Serial.println("OK IDLE");
+        s_usb.println("OK IDLE");
         return;
     }
     if (!strcmp(cmd, "TEST")) {
         const int on = a1 ? atoi(a1) : 1;
         if (on && (s_state == DAUCUS_ST_IDLE || s_state == DAUCUS_ST_LANDED || s_state == DAUCUS_ST_ERROR)) {
             enter_state(DAUCUS_ST_TEST, millis());
-            Serial.println("OK TEST 1");
+            s_usb.println("OK TEST 1");
         } else if (!on && s_state == DAUCUS_ST_TEST) {
             enter_state(DAUCUS_ST_IDLE, millis());
-            Serial.println("OK TEST 0");
+            s_usb.println("OK TEST 0");
         } else {
-            Serial.println("ERR TEST invalid state");
+            s_usb.println("ERR TEST invalid state");
         }
         return;
     }
     if (!strcmp(cmd, "ZERO")) {
-        estimator_set_pad_ref(s_last_pressure, s_last_temp_c);
+        estimator_set_pad_ref(s_pad_press_lpf, s_last_temp_c);
         daucus_apogee_reset(&s_apogee);
-        Serial.println("OK ZERO");
+        s_usb.println("OK ZERO");
         return;
     }
     if (!strcmp(cmd, "RESET_KF")) {
@@ -1179,17 +1305,17 @@ static void usb_handle_cmd(char *line)
 #if DAUCUS_USE_INSLIB
         s_ins.reset();
 #endif
-        Serial.println("OK RESET_KF");
+        s_usb.println("OK RESET_KF");
         return;
     }
     if (!strcmp(cmd, "RAW")) {
         s_raw_stream = (a1 && atoi(a1) != 0);
-        Serial.printf("OK RAW %d\n", s_raw_stream ? 1 : 0);
+        s_usb.printf("OK RAW %d\n", s_raw_stream ? 1 : 0);
         return;
     }
     if (!strcmp(cmd, "CAL") && a1 && !strcmp(a1, "GYRO")) {
         if (s_state != DAUCUS_ST_IDLE && s_state != DAUCUS_ST_TEST) {
-            Serial.println("ERR CAL only in IDLE/TEST");
+            s_usb.println("ERR CAL only in IDLE/TEST");
             return;
         }
         float prev[3];
@@ -1205,103 +1331,105 @@ static void usb_handle_cmd(char *line)
 #if DAUCUS_USE_INSLIB
             s_ins.reset();
 #endif
-            Serial.printf("OK CAL GYRO %.3f %.3f %.3f\n", (double)o[0], (double)o[1], (double)o[2]);
+            s_usb.printf("OK CAL GYRO %.3f %.3f %.3f\n", (double)o[0], (double)o[1], (double)o[2]);
         } else {
             s_sensor.imu.setGyroOffset(prev[0], prev[1], prev[2]);
-            Serial.println("ERR CAL GYRO moved/out-of-range");
+            s_usb.println("ERR CAL GYRO moved/out-of-range");
         }
         return;
     }
     if (!strcmp(cmd, "SERVO")) {
         if (s_state != DAUCUS_ST_TEST) {
-            Serial.println("ERR SERVO requires TEST mode");
+            s_usb.println("ERR SERVO requires TEST mode");
             return;
         }
         if (a1 && !strcmp(a1, "LOCK")) {
             servo_lock_parachute();
-            Serial.println("OK SERVO LOCK");
+            s_usb.println("OK SERVO LOCK");
         } else if (a1 && !strcmp(a1, "DEPLOY")) {
             servo_deploy_parachute(millis());
-            Serial.println("OK SERVO DEPLOY");
+            s_usb.println("OK SERVO DEPLOY");
         } else if (a1 && a2) {
             const int ch = atoi(a1);
             const int us = atoi(a2);
             if (ch < 1 || ch > 4 || us < 500 || us > 2500) {
-                Serial.println("ERR SERVO range");
+                s_usb.println("ERR SERVO range");
             } else {
                 s_tvc_circle_on = false;
                 servo_write_ch((uint8_t)ch, (uint16_t)us);
-                Serial.printf("OK SERVO %d %d\n", ch, us);
+                s_usb.printf("OK SERVO %d %d\n", ch, us);
             }
         } else {
-            Serial.println("ERR SERVO syntax");
+            s_usb.println("ERR SERVO syntax");
         }
         return;
     }
     if (!strcmp(cmd, "TVC")) {
         if (s_state != DAUCUS_ST_TEST) {
-            Serial.println("ERR TVC requires TEST mode");
+            s_usb.println("ERR TVC requires TEST mode");
             return;
         }
         if (a1 && !strcmp(a1, "CENTER")) {
             s_tvc_circle_on = false;
             tvc_apply_deg(0.0f, 0.0f);
-            Serial.println("OK TVC CENTER");
+            s_usb.println("OK TVC CENTER");
         } else if (a1 && !strcmp(a1, "CIRCLE")) {
             s_tvc_circle_t0 = millis();
             s_tvc_circle_on = true;
-            Serial.println("OK TVC CIRCLE");
+            s_usb.println("OK TVC CIRCLE");
         } else if (a1 && a2) {
             s_tvc_circle_on = false;
             tvc_apply_deg((float)atof(a1), (float)atof(a2));
-            Serial.printf("OK TVC %.2f %.2f\n", (double)s_tvc.cmd_x_deg, (double)s_tvc.cmd_y_deg);
+            s_usb.printf("OK TVC %.2f %.2f\n", (double)s_tvc.cmd_x_deg, (double)s_tvc.cmd_y_deg);
         } else {
-            Serial.println("ERR TVC syntax");
+            s_usb.println("ERR TVC syntax");
         }
         return;
     }
     if (!strcmp(cmd, "BUZZ")) {
         buzz_start(4000, 200);
-        Serial.println("OK BUZZ");
+        s_usb.println("OK BUZZ");
         return;
     }
     if (!strcmp(cmd, "RGB") && a1 && a2 && a3) {
         s_rgb_override = true;
         s_rgb_ov_until = millis() + 3000u;
         rgb_set((uint8_t)atoi(a1), (uint8_t)atoi(a2), (uint8_t)atoi(a3));
-        Serial.println("OK RGB");
+        s_usb.println("OK RGB");
         return;
     }
     // Experiment board bridge commands
     if (!strcmp(cmd, "EXP") && a1) {
         if (!s_exp_present) {
-            Serial.println("ERR EXP not connected on I2C 0x42");
+            s_usb.println("ERR EXP not connected on I2C 0x42");
             return;
         }
         const uint32_t now = millis();
         if (!strcmp(a1, "START")) {
             exp_send_cmd(DAUCUS_EXP_CMD_START, 0, 0, now);
-            Serial.println("OK EXP START");
+            s_usb.println("OK EXP START");
         } else if (!strcmp(a1, "STOP")) {
             exp_send_cmd(DAUCUS_EXP_CMD_STOP, 0, 0, now);
-            Serial.println("OK EXP STOP");
+            s_usb.println("OK EXP STOP");
         } else if (!strcmp(a1, "TARE")) {
             exp_send_cmd(DAUCUS_EXP_CMD_TARE, 0, 0, now);
-            Serial.println("OK EXP TARE");
+            s_usb.println("OK EXP TARE");
         } else if (!strcmp(a1, "ERASE")) {
             if (s_exp_st.flags & DAUCUS_EXP_FL_RECORDING) {
-                Serial.println("ERR EXP stop recording first");
+                s_usb.println("ERR EXP stop recording first");
             } else {
                 exp_send_cmd(DAUCUS_EXP_CMD_ERASE, 0, 0, now);
-                Serial.println("OK EXP ERASE");
+                s_usb.println("OK EXP ERASE");
             }
         } else if (!strcmp(a1, "CFG") && a2 && a3) {
             const uint8_t g = (uint8_t)atoi(a2);
             const uint8_t r = (uint8_t)atoi(a3);
+            daucus_param_set(&s_params, DAUCUS_P_EXP_GAIN_CODE, (float)(g & 0x07u));
+            daucus_param_set(&s_params, DAUCUS_P_EXP_RATE_CODE, (float)(r & 0x07u));
             exp_send_cmd(DAUCUS_EXP_CMD_CONFIG, g, r, now);
-            Serial.printf("OK EXP CFG %u %u\n", (unsigned)g, (unsigned)r);
+            s_usb.printf("OK EXP CFG %u %u\n", (unsigned)g, (unsigned)r);
         } else {
-            Serial.println("ERR EXP unknown subcommand");
+            s_usb.println("ERR EXP unknown subcommand");
         }
         return;
     }
@@ -1310,92 +1438,102 @@ static void usb_handle_cmd(char *line)
         if (!strcmp(a1, "LIST")) {
             for (int i = 0; i < DAUCUS_PARAM_COUNT; i++) {
                 const daucus_param_meta_t &m = DAUCUS_PARAM_META[i];
-                Serial.printf("P %s %.6g %.6g %.6g %.6g\n",
+                s_usb.printf("P %s %.6g %.6g %.6g %.6g\n",
                               m.key, (double)s_params.v[i], (double)m.def_val,
                               (double)m.min_val, (double)m.max_val);
             }
-            Serial.println("P END");
+            s_usb.println("P END");
         } else if (!strcmp(a1, "SET") && a2 && a3) {
             const int id = daucus_param_find(a2);
-            if (id < 0) { Serial.println("ERR PARAM unknown key"); return; }
+            if (id < 0) { s_usb.println("ERR PARAM unknown key"); return; }
+            const bool remap = (id == DAUCUS_P_SRV_PIN || id == DAUCUS_P_TVC_ENABLE);
+            if (remap && s_state == DAUCUS_ST_ARMED) {
+                s_usb.println("ERR PARAM disarm before changing servo pins");
+                return;
+            }
             daucus_param_set(&s_params, id, (float)atof(a3));
             imu_cal_apply();
-            if (id == DAUCUS_P_LORA_FREQ_MHZ || id == DAUCUS_P_LORA_TX_DBM)
-                s_lora_reconfig = true;
-            Serial.printf("OK PARAM %s=%.6g\n", DAUCUS_PARAM_META[id].key, (double)s_params.v[id]);
+            if (remap) actuators_begin();
+            s_usb.printf("OK PARAM %s=%.6g\n", DAUCUS_PARAM_META[id].key, (double)s_params.v[id]);
         } else if (!strcmp(a1, "SAVE")) {
-            if (params_save()) Serial.println("OK PARAM SAVED");
-            else               Serial.println("ERR PARAM SAVE failed (check Flash FS size)");
+            if (params_save()) s_usb.println("OK PARAM SAVED");
+            else               s_usb.println("ERR PARAM SAVE failed (check Flash FS size)");
         } else if (!strcmp(a1, "DEFAULT")) {
+            if (s_state == DAUCUS_ST_ARMED) { s_usb.println("ERR PARAM disarm first"); return; }
             daucus_params_defaults(&s_params);
             imu_cal_apply();
+            actuators_begin();
             params_save();
-            Serial.println("OK PARAM DEFAULT");
+            s_usb.println("OK PARAM DEFAULT");
         } else {
-            Serial.println("ERR PARAM syntax");
+            s_usb.println("ERR PARAM syntax");
         }
         return;
     }
     // LittleFS Flight Logs
     if (!strcmp(cmd, "LOG") && a1) {
-        if (!s_fs_ok) { Serial.println("ERR LOG no LittleFS partition"); return; }
+        if (!s_fs_ok) { s_usb.println("ERR LOG no LittleFS partition"); return; }
         if (!strcmp(a1, "LIST")) {
-            FSInfo info;
-            LittleFS.info(info);
-            Serial.printf("LOGINFO {\"used_kb\":%lu,\"total_kb\":%lu,\"rec_sz\":%u}\n",
-                          (unsigned long)(info.usedBytes / 1024u),
-                          (unsigned long)(info.totalBytes / 1024u),
+            if (!s_logging) fs_refresh();
+            s_usb.printf("LOGINFO {\"used_kb\":%lu,\"total_kb\":%lu,\"rec_sz\":%u}\n",
+                          (unsigned long)(s_fs_used / 1024u),
+                          (unsigned long)(s_fs_total / 1024u),
                           (unsigned)sizeof(daucus_log_rec_t));
             Dir dir = LittleFS.openDir("/");
             while (dir.next()) {
                 const String nm = dir.fileName();
                 if (nm.startsWith("flt_") && nm.endsWith(".bin")) {
                     const uint32_t sz = dir.fileSize();
-                    Serial.printf("LOGFILE %s %lu %lu\n",
+                    s_usb.printf("LOGFILE %s %lu %lu\n",
                                   nm.c_str(), (unsigned long)sz,
                                   (unsigned long)(sz / sizeof(daucus_log_rec_t)));
                 }
             }
-            Serial.println("LOGLIST END");
+            s_usb.println("LOGLIST END");
         } else if (!strcmp(a1, "DUMP") && a2) {
-            if (s_logging) { Serial.println("ERR LOG active"); return; }
+            if (s_logging) { s_usb.println("ERR LOG active"); return; }
             char path[32];
             if (a2[0] == '/') snprintf(path, sizeof(path), "%s", a2);
             else              snprintf(path, sizeof(path), "/%s", a2);
             s_dump_file = LittleFS.open(path, "r");
-            if (!s_dump_file) { Serial.println("ERR LOG file not found"); return; }
+            if (!s_dump_file) { s_usb.println("ERR LOG file not found"); return; }
             s_dump_active = true;
-            Serial.printf("LOGBEGIN %s %lu\n", a2,
+            s_usb.printf("LOGBEGIN %s %lu\n", a2,
                           (unsigned long)(s_dump_file.size() / sizeof(daucus_log_rec_t)));
         } else if (!strcmp(a1, "STOP")) {
             if (s_dump_active) {
                 s_dump_file.close();
                 s_dump_active = false;
-                Serial.println("LOGEND ABORT");
+                s_usb.println("LOGEND ABORT");
             }
         } else if (!strcmp(a1, "ERASE")) {
             if (s_logging || (s_state != DAUCUS_ST_IDLE && s_state != DAUCUS_ST_TEST && s_state != DAUCUS_ST_LANDED)) {
-                Serial.println("ERR LOG ERASE only when IDLE/TEST");
+                s_usb.println("ERR LOG ERASE only when IDLE/TEST");
                 return;
             }
-            Dir dir = LittleFS.openDir("/");
             int removed = 0;
-            while (dir.next()) {
-                const String nm = dir.fileName();
-                if (nm.startsWith("flt_") && nm.endsWith(".bin")) {
+            bool again  = true;
+            while (again) {              // reopen after each removal: never iterate a changing dir
+                again = false;
+                Dir dir = LittleFS.openDir("/");
+                while (dir.next()) {
+                    const String nm = dir.fileName();
+                    if (!nm.startsWith("flt_") || !nm.endsWith(".bin")) continue;
                     char path[32];
                     snprintf(path, sizeof(path), "/%s", nm.c_str());
-                    if (LittleFS.remove(path)) removed++;
+                    if (LittleFS.remove(path)) { removed++; again = true; }
+                    break;
                 }
             }
-            Serial.printf("OK LOG ERASE %d\n", removed);
+            fs_refresh();
+            s_usb.printf("OK LOG ERASE %d\n", removed);
         } else {
-            Serial.println("ERR LOG syntax");
+            s_usb.println("ERR LOG syntax");
         }
         return;
     }
 
-    Serial.printf("ERR unknown '%s'\n", cmd);
+    s_usb.printf("ERR unknown '%s'\n", cmd);
 }
 
 static void usb_poll_rx(void)
@@ -1422,12 +1560,12 @@ static void usb_service_dump(void)
 {
     if (!s_dump_active || !Serial) return;
     static const char hx[] = "0123456789abcdef";
-    for (int burst = 0; burst < 6 && Serial.availableForWrite() > 160; burst++) {
+    for (int burst = 0; burst < 6 && s_usb.room() > 1024u; burst++) {
         daucus_log_rec_t r;
         if (s_dump_file.read((uint8_t *)&r, sizeof(r)) != sizeof(r)) {
             s_dump_file.close();
             s_dump_active = false;
-            Serial.println("LOGEND OK");
+            s_usb.println("LOGEND OK");
             return;
         }
         char line[160];
@@ -1440,7 +1578,7 @@ static void usb_service_dump(void)
             line[k++] = hx[b[i] & 0x0F];
         }
         line[k++] = '\n';
-        Serial.write((const uint8_t *)line, (size_t)k);
+        s_usb.write((const uint8_t *)line, (size_t)k);
     }
 }
 
@@ -1450,7 +1588,7 @@ static void usb_emit_telemetry(uint32_t now_ms, float acc_g)
     static uint8_t  slot    = 0;
     if (!Serial || s_dump_active) return;
     if ((uint32_t)(now_ms - last_ms) < 50u) return; // 20 Hz total
-    if (Serial.availableForWrite() < 260) return;
+    if (s_usb.room() < 2048u) return; // PC is not reading: skip, never block
     last_ms = now_ms;
 
     // Rotate S (10 Hz) and E (5-10 Hz) + optional R (20 Hz when calibrating)
@@ -1476,7 +1614,7 @@ static void usb_emit_telemetry(uint32_t now_ms, float acc_g)
         const float rz = az / sz + PRM(IMU_ACC_OFF_Z);
         float goff[3];
         s_sensor.imu.getGyroOffset(goff[0], goff[1], goff[2]);
-        Serial.printf(
+        s_usb.printf(
             "R {\"t\":%lu,\"acc\":[%.4f,%.4f,%.4f],\"accr\":[%.5f,%.5f,%.5f],"
             "\"gyr\":[%.3f,%.3f,%.3f],\"mag\":[%.2f,%.2f,%.2f],"
             "\"p\":%.1f,\"temp\":%.2f,\"goff\":[%.3f,%.3f,%.3f]}\n",
@@ -1490,11 +1628,9 @@ static void usb_emit_telemetry(uint32_t now_ms, float acc_g)
     }
 
     if ((slot++ & 1u) == 0u) {
-        FSInfo info = {};
-        if (s_fs_ok) LittleFS.info(info);
         const uint32_t flt_ms = (s_launch_ms != 0 && s_state >= DAUCUS_ST_ASCENT && s_state <= DAUCUS_ST_LANDED)
                                     ? (uint32_t)(now_ms - s_launch_ms) : 0u;
-        Serial.printf(
+        s_usb.printf(
             "S {\"t\":%lu,\"tf\":%lu,\"fw\":%d,\"st\":%u,\"fl\":%u,"
             "\"p\":[%.2f,%.2f,%.2f],\"v\":[%.2f,%.2f,%.2f],\"a\":[%.2f,%.2f,%.2f],"
             "\"q\":[%.4f,%.4f,%.4f,%.4f],\"rpy\":[%.1f,%.1f,%.1f],"
@@ -1517,11 +1653,11 @@ static void usb_emit_telemetry(uint32_t now_ms, float acc_g)
             (double)s_tvc.cmd_x_deg, (double)s_tvc.cmd_y_deg, (unsigned)s_tvc.active, tvc_enabled() ? 1 : 0,
             (s_flags & DAUCUS_FL_TRH_IN) ? 1 : 0,
             s_lora_ok ? 1 : 0, (unsigned long)s_lora_tx_count,
-            s_fs_ok ? 1 : 0, (unsigned long)(info.usedBytes / 1024u),
-            (unsigned long)(info.totalBytes / 1024u),
+            s_fs_ok ? 1 : 0, (unsigned long)(s_fs_used / 1024u),
+            (unsigned long)(s_fs_total / 1024u),
             (unsigned)s_log_flight_id, (unsigned long)s_log_rec_count);
     } else {
-        Serial.printf(
+        s_usb.printf(
             "E {\"t\":%lu,\"ok\":%d,\"fl\":%u,\"g\":%u,\"r\":%u,\"cm\":%u,\"hz\":%u,"
             "\"n\":%lu,\"kb\":[%u,%u],"
             "\"uv\":[%ld,%ld,%ld],\"rms\":[%u,%u,%u],\"pk\":[%u,%u,%u],\"f\":[%.1f,%.1f,%.1f]}\n",
@@ -1550,19 +1686,13 @@ void setup()
     // Mount internal XIAO RP2350 LittleFS flash partition first so we know TVC/servo pin map
     s_fs_ok = LittleFS.begin();
     if (s_fs_ok) s_flags |= DAUCUS_FL_FLASH_OK;
+    fs_refresh();
     params_load();
     daucus_tvc_reset(&s_tvc);
 
-    if (buzz_pin_free()) pinMode(DAUCUS_PIN_BUZZER, OUTPUT);
-    if (rgb_pin_free()) {
-        s_rgb.begin();
-        s_rgb.setBrightness(60);
-        rgb_set(40, 0, 60);
-    }
-
-    // Center TVC gimbal (if enabled) and put parachute servo into locked position
-    if (tvc_enabled()) tvc_center();
-    servo_lock_parachute();
+    // Center TVC gimbal (if enabled) and put parachute servos into locked position
+    actuators_begin();
+    rgb_set(40, 0, 60);
 
     // Initialize TriSensePro + INS
     const bool sens_ok = sensors_begin();
@@ -1572,6 +1702,7 @@ void setup()
     const float t_c  = s_sensor.readTemperature();
     if (p_pa > 30000.0f && p_pa < 120000.0f) {
         s_last_pressure = p_pa;
+        s_pad_press_lpf = p_pa;
         s_last_temp_c   = t_c;
         estimator_set_pad_ref(p_pa, t_c);
     } else {
@@ -1579,6 +1710,7 @@ void setup()
     }
 
     s_trh_was_in = (digitalRead(DAUCUS_PIN_TRH) == HIGH);
+    s_att_fresh_ms = millis();
     s_state = sens_ok ? DAUCUS_ST_IDLE : DAUCUS_ST_ERROR;
     buzz_start(sens_ok ? 4000 : 1200, sens_ok ? 120 : 400);
 
@@ -1598,12 +1730,29 @@ void loop()
     const uint32_t now_us = micros();
 
     // 1. Update attitude & world-frame acceleration (200 Hz epochs)
-    const bool in_flight = (s_state == DAUCUS_ST_ASCENT || s_state == DAUCUS_ST_APOGEE ||
-                            s_state == DAUCUS_ST_DESCENT);
+    const bool in_flight = state_in_flight();
     attitude_step(in_flight);
 
     float kf_dt = 1.0f / (float)NAV_RATE_HZ;
-    if (s_att.fresh && s_att.a_valid) {
+    if (s_att.fresh) {
+        s_att_fresh_ms = now_ms;
+        if (s_state != DAUCUS_ST_ERROR) s_flags |= DAUCUS_FL_IMU_OK;
+    }
+    const bool imu_lost = (uint32_t)(now_ms - s_att_fresh_ms) > 250u;
+    if (imu_lost) {
+        // IMU stopped delivering: do not keep acting on its last sample. Altitude
+        // and vz continue from the barometer alone, so apogee is still detected.
+        s_flags &= (uint16_t)~DAUCUS_FL_IMU_OK;
+        s_att.a_valid = false;
+        const uint32_t el = (uint32_t)(now_us - last_kf_us);
+        if (el >= 20000u) {
+            last_kf_us = now_us;
+            const float dt = fminf((float)el * 1e-6f, 0.1f);
+            daucus_kf_predict(&s_kx, 0.0f, dt, DAUCUS_KF_NO_IMU_PSD, 0.0f);
+            daucus_kf_predict(&s_ky, 0.0f, dt, DAUCUS_KF_NO_IMU_PSD, 0.0f);
+            daucus_kf_predict(&s_kz, 0.0f, dt, DAUCUS_KF_NO_IMU_PSD, 0.0f);
+        }
+    } else if (s_att.fresh && s_att.a_valid) {
         kf_dt = (last_kf_us != 0) ? (float)(uint32_t)(now_us - last_kf_us) * 1e-6f
                                   : (1.0f / (float)NAV_RATE_HZ);
         last_kf_us = now_us;
@@ -1641,6 +1790,9 @@ void loop()
             daucus_tvc_step(&s_tvc, &tcfg, s_att.R, s_att.w_body_dps, acc_g,
                             (s_state == DAUCUS_ST_ASCENT) ? 1 : 0, kf_dt, now_ms);
             tvc_apply_deg(s_tvc.cmd_x_deg, s_tvc.cmd_y_deg);
+        } else if (imu_lost && s_state != DAUCUS_ST_TEST) {
+            daucus_tvc_reset(&s_tvc);    // no attitude: hold the nozzle straight
+            tvc_center();
         }
         if (s_tvc.active) s_flags |= DAUCUS_FL_TVC_ACT;
         else              s_flags &= (uint16_t)~DAUCUS_FL_TVC_ACT;
@@ -1656,6 +1808,8 @@ void loop()
         if (p_pa > 30000.0f && p_pa < 120000.0f) {
             s_last_pressure = p_pa;
             s_last_temp_c   = t_c;
+            if (s_pad_press_lpf < 30000.0f) s_pad_press_lpf = p_pa;
+            if (!in_flight) s_pad_press_lpf += 0.02f * (p_pa - s_pad_press_lpf);
             s_flags |= DAUCUS_FL_BARO_OK;
             if (!s_have_pad_ref && now_ms > 2000u)
                 estimator_set_pad_ref(p_pa, t_c);
@@ -1669,9 +1823,10 @@ void loop()
     GpsFix g;
     if (gps_acquire(&g)) {
         s_gps = g;
-        if (g.valid && g.fix >= 2 && (uint32_t)(now_ms - g.t_ms) < 3000u) {
+        const uint32_t t_gps = millis();  // Core 1 may have stamped the fix after now_ms
+        if (g.valid && g.fix >= 2 && (uint32_t)(t_gps - g.t_ms) < 3000u) {
             s_flags |= DAUCUS_FL_GPS_FIX;
-            estimator_fuse_gps(g, acc_g, now_ms);
+            estimator_fuse_gps(g, acc_g, t_gps);
         } else {
             s_flags &= (uint16_t)~DAUCUS_FL_GPS_FIX;
         }
@@ -1715,17 +1870,9 @@ void loop()
         p.temp_c_x10 = clamp_i16(s_last_temp_c * 10.0f);
         p.pressure_pa = (uint32_t)(s_last_pressure > 0.0f ? lrintf(s_last_pressure) : 0L);
 
-        // Peak flutter channel summary from Experiment board
-        uint16_t best_rms = 0, best_f = 0;
-        if (s_exp_present) {
-            for (int i = 0; i < 3; i++) {
-                if (s_exp_st.rms_uv[i] >= best_rms) {
-                    best_rms = s_exp_st.rms_uv[i];
-                    best_f   = s_exp_st.freq_hz_x10[i];
-                }
-            }
-            p.exp_flags = s_exp_st.flags;
-        }
+        uint16_t best_rms, best_f;
+        exp_peak_channel(&best_rms, &best_f);
+        if (s_exp_present) p.exp_flags = s_exp_st.flags;
         p.exp_rms_uv   = best_rms;
         p.exp_freq_x10 = best_f;
         p.gps_hdop_x10 = s_gps.hdop_x10;
@@ -1737,8 +1884,6 @@ void loop()
         snap.period_ms = (hz > 0.2f) ? (uint32_t)lrintf(1000.0f / hz) : 500u;
         snap.freq_hz   = (uint32_t)lrintf(PRM(LORA_FREQ_MHZ) * 1e6f);
         snap.tx_dbm    = (uint8_t)lrintf(PRM(LORA_TX_DBM));
-        snap.reconfig  = s_lora_reconfig;
-        s_lora_reconfig = false;
         tlm_publish(&snap);
     }
 
@@ -1767,8 +1912,7 @@ void loop()
         rec.lat_1e7        = s_gps.lat_1e7;
         rec.lon_1e7        = s_gps.lon_1e7;
         rec.pressure_pa    = (uint32_t)(s_last_pressure > 0.0f ? lrintf(s_last_pressure) : 0L);
-        rec.exp_rms_uv     = s_exp_present ? s_exp_st.rms_uv[0] : 0u;
-        rec.exp_freq_x10   = s_exp_present ? s_exp_st.freq_hz_x10[0] : 0u;
+        exp_peak_channel(&rec.exp_rms_uv, &rec.exp_freq_x10);
         rec.gps_sats       = s_gps.sats;
         rec.servo_deployed = s_chute_deployed ? 1u : 0u;
         rec.tvc_x_ddeg     = clamp_i16(s_tvc.cmd_x_deg * 10.0f);
@@ -1776,6 +1920,7 @@ void loop()
         daucus_log_seal(&rec);
         log_append(&rec);
     }
+    log_service(now_ms, s_tvc.active != 0);
 
     // 8. UI & USB Diagnostics
     rgb_service(now_ms);
@@ -1783,107 +1928,13 @@ void loop()
     usb_poll_rx();
     usb_service_dump();
     usb_emit_telemetry(now_ms, acc_g);
+    s_usb.service();
 }
 
 // =====================================================================
 //  11. CORE 1 — LK76 GPS (UART0 / Serial1) + LoRa Ra-02 (SPI1)
 // =====================================================================
-class Lk76Nmea {
-public:
-    void begin(void) { _n = 0; memset(&_fix, 0, sizeof(_fix)); }
-
-    bool feed(char c)
-    {
-        if (c == '$') { _n = 0; _buf[_n++] = c; return false; }
-        if (_n == 0)  return false;
-        if (c == '\r' || c == '\n') {
-            _buf[_n] = '\0';
-            const bool ok = parse();
-            _n = 0;
-            return ok;
-        }
-        if (_n < sizeof(_buf) - 1u) _buf[_n++] = c;
-        else                        _n = 0;
-        return false;
-    }
-
-    const GpsFix &fix(void) const { return _fix; }
-
-private:
-    char    _buf[110];
-    uint8_t _n = 0;
-    GpsFix  _fix = {};
-
-    uint8_t split(char *f[], uint8_t maxf)
-    {
-        uint8_t n = 0;
-        char *p = _buf;
-        f[n++] = p;
-        while (*p && n < maxf) {
-            if (*p == ',')      { *p = '\0'; f[n++] = p + 1; }
-            else if (*p == '*') { *p = '\0'; break; }
-            p++;
-        }
-        return n;
-    }
-
-    static int32_t parse_coord(const char *s, char hemi, uint8_t ddig)
-    {
-        if (!s || !*s) return 0;
-        char db[4] = { 0, 0, 0, 0 };
-        for (uint8_t i = 0; i < ddig && s[i]; i++) db[i] = s[i];
-        double val = (double)atoi(db) + atof(s + ddig) / 60.0;
-        if (hemi == 'S' || hemi == 'W') val = -val;
-        return (int32_t)(val * 1e7);
-    }
-
-    bool parse(void)
-    {
-        if (_n < 7 || _buf[0] != '$') return false;
-        char *f[20];
-        const uint8_t nf = split(f, 20);
-        if (nf < 10) return false;
-        const char *type = f[0] + 3;
-        const uint32_t now = millis();
-
-        if (!strncmp(type, "GGA", 3) && nf >= 10) {
-            const int q = atoi(f[6]);
-            _fix.sats     = (uint8_t)atoi(f[7]);
-            _fix.hdop_x10 = (uint8_t)lrintf(fminf(255.0f, (float)atof(f[8]) * 10.0f));
-            if (q > 0 && *f[2] && *f[4]) {
-                _fix.lat_1e7   = parse_coord(f[2], f[3][0], 2);
-                _fix.lon_1e7   = parse_coord(f[4], f[5][0], 3);
-                _fix.alt_msl_m = (float)atof(f[9]);
-                _fix.fix       = (_fix.sats >= 4) ? 3u : 2u;
-                _fix.valid     = true;
-                _fix.t_ms      = now;
-                return true;
-            } else {
-                _fix.fix   = 0;
-                _fix.valid = false;
-                return true;
-            }
-        }
-        if (!strncmp(type, "RMC", 3) && nf >= 9) {
-            if (f[2][0] != 'A') return false;
-            if (*f[3] && *f[5]) {
-                _fix.lat_1e7 = parse_coord(f[3], f[4][0], 2);
-                _fix.lon_1e7 = parse_coord(f[5], f[6][0], 3);
-            }
-            const float spd = (float)atof(f[7]) * 0.514444f;
-            const float crs = (float)atof(f[8]) * (float)DEG_TO_RAD;
-            _fix.vel_e = spd * sinf(crs);
-            _fix.vel_n = spd * cosf(crs);
-            _fix.valid = true;
-            if (_fix.fix < 2) _fix.fix = 3;
-            _fix.t_ms  = now;
-            return true;
-        }
-        return false;
-    }
-};
-
-static Lk76Nmea s_nmea;
+static DaucusNmea s_nmea;
 
 static void gps_send_pcas(const char *body)
 {
@@ -1943,6 +1994,19 @@ static bool lora_configure(uint32_t freq_hz, uint8_t tx_dbm)
     return true;
 }
 
+// Core 1 only: radio settings in use, retry timer
+static uint32_t s_radio_freq  = 0;
+static uint8_t  s_radio_dbm   = 0;
+static uint32_t s_radio_t_ms  = 0;
+
+static void radio_start(uint32_t freq_hz, uint8_t tx_dbm)
+{
+    s_radio_freq = freq_hz;
+    s_radio_dbm  = tx_dbm;
+    s_radio_t_ms = millis();
+    s_lora_ok    = lora_configure(freq_hz, tx_dbm);
+}
+
 void setup1()
 {
     while (!s_core0_ready) tight_loop_contents();
@@ -1961,7 +2025,7 @@ void setup1()
 
     const uint32_t freq_hz = (uint32_t)lrintf(PRM(LORA_FREQ_MHZ) * 1e6f);
     const uint8_t  tx_dbm  = (uint8_t)lrintf(PRM(LORA_TX_DBM));
-    s_lora_ok = lora_configure(freq_hz, tx_dbm);
+    radio_start(freq_hz, tx_dbm);
 }
 
 void loop1()
@@ -1970,23 +2034,37 @@ void loop1()
 
     // 1. Drain LK76 NMEA stream
     for (int i = 0; i < 64 && Serial1.available(); i++) {
-        if (s_nmea.feed((char)Serial1.read()))
+        if (s_nmea.feed((char)Serial1.read(), millis()))
             gps_publish(&s_nmea.fix());
     }
 
     // 2. Transmit LoRa telemetry at requested flight/ground cadence
     LoraSnapshot snap;
-    if (s_lora_ok && tlm_acquire(&snap)) {
-        if (snap.reconfig) {
-            s_lora_ok = lora_configure(snap.freq_hz, snap.tx_dbm);
-        }
-        const uint32_t now = millis();
-        if (s_lora_ok && (uint32_t)(now - last_tx_ms) >= snap.period_ms) {
-            last_tx_ms = now;
-            LoRa.beginPacket();
-            LoRa.write((const uint8_t *)&snap.pkt, sizeof(snap.pkt));
-            LoRa.endPacket();  // ~25 ms airtime at SF7 / 250 kHz on Core 1
-            s_lora_tx_count = s_lora_tx_count + 1u;
-        }
+    if (!tlm_acquire(&snap) || snap.period_ms == 0) return;
+    const uint32_t now = millis();
+
+    if (snap.freq_hz != s_radio_freq || snap.tx_dbm != s_radio_dbm) {
+        radio_start(snap.freq_hz, snap.tx_dbm);
+        return;
     }
+    if (!s_lora_ok) {
+        // Radio missing or lost (brown-out, vibration): try again every 3 s
+        if ((uint32_t)(now - s_radio_t_ms) >= 3000u) radio_start(snap.freq_hz, snap.tx_dbm);
+        return;
+    }
+    if ((uint32_t)(now - last_tx_ms) < snap.period_ms) return;
+
+    // One packet is ~59 ms on air (64 B, SF7, 250 kHz). It is sent asynchronously
+    // so GPS keeps flowing and a dead radio cannot hang this core.
+    if (!LoRa.beginPacket()) {
+        if ((uint32_t)(now - last_tx_ms) >= snap.period_ms + 500u) {
+            s_radio_t_ms = now;
+            s_lora_ok    = false;        // still "transmitting": restart it
+        }
+        return;
+    }
+    last_tx_ms = now;
+    LoRa.write((const uint8_t *)&snap.pkt, sizeof(snap.pkt));
+    LoRa.endPacket(true);
+    s_lora_tx_count = s_lora_tx_count + 1u;
 }

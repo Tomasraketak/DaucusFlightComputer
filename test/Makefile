@@ -1,14 +1,14 @@
 CXX := g++
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Wdouble-promotion
 
-.PHONY: check test sync sync-fix pycheck clean
+.PHONY: check test pinout sync sync-fix pycheck clean
 
-check: sync test pycheck
+check: sync test pinout pycheck
 
 test: test_daucus
 	./test_daucus
 
-test_daucus: test_daucus.cpp ../common/daucus_kf.h ../common/daucus_protocol.h ../common/daucus_params.h ../common/daucus_tvc.h
+test_daucus: test_daucus.cpp ../common/daucus_kf.h ../common/daucus_protocol.h ../common/daucus_params.h ../common/daucus_tvc.h ../common/daucus_nmea.h
 	$(CXX) $(CXXFLAGS) -o $@ test_daucus.cpp -lm
 
 sync:
@@ -16,13 +16,19 @@ sync:
 	@diff -q ../common/daucus_protocol.h ../Daucus_FC/daucus_protocol.h
 	@diff -q ../common/daucus_params.h   ../Daucus_FC/daucus_params.h
 	@diff -q ../common/daucus_tvc.h      ../Daucus_FC/daucus_tvc.h
+	@diff -q ../common/daucus_nmea.h     ../Daucus_FC/daucus_nmea.h
+	@diff -q ../common/daucus_usb_tx.h   ../Daucus_FC/daucus_usb_tx.h
+	@diff -q ../common/daucus_usb_tx.h   ../Experiment_Flutter/daucus_usb_tx.h
 	@diff -q ../common/daucus_protocol.h ../Experiment_Flutter/daucus_protocol.h
 	@diff -q ../common/daucus_protocol.h ../Ground_Receiver/daucus_protocol.h
 	@echo "OK    shared headers are in sync"
 
+pinout:
+	python3 ../tools/check_pinout.py
+
 sync-fix:
-	cp ../common/daucus_kf.h ../common/daucus_protocol.h ../common/daucus_params.h ../common/daucus_tvc.h ../Daucus_FC/
-	cp ../common/daucus_protocol.h ../Experiment_Flutter/
+	cp ../common/daucus_kf.h ../common/daucus_protocol.h ../common/daucus_params.h ../common/daucus_tvc.h ../common/daucus_nmea.h ../common/daucus_usb_tx.h ../Daucus_FC/
+	cp ../common/daucus_protocol.h ../common/daucus_usb_tx.h ../Experiment_Flutter/
 	cp ../common/daucus_protocol.h ../Ground_Receiver/
 
 pycheck:
